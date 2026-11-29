@@ -1,0 +1,31 @@
+# gesummv's one group, both sums into the axpby over buffers of depth 1, JOBS 3
+# both rows give in the same cycle: the axpby fires on each; the run is a dot row's and the axpby's and the buffer's cycle
+
+unit mul_a SimdLanes latency 0 ii 1 span 1 t 1 inputs 2
+unit sum_a TreeAccumulate latency 1 ii 1 span 1 t 2 inputs 0
+unit mul_b SimdLanes latency 0 ii 1 span 1 t 1 inputs 2
+unit sum_b TreeAccumulate latency 1 ii 1 span 1 t 2 inputs 0
+unit axpby SimdLanes latency 0 ii 1 span 1 t 1 inputs 0
+link mul_a sum_a depth 0
+link sum_a axpby depth 1
+link mul_b sum_b depth 0
+link sum_b axpby depth 1
+fork mul_a.1 mul_b.1
+jobs 3
+start 0 taken
+expect run index=0 firings=6 busy=7 stall_in=0 stall_out=0 flush=1
+# E - s = 8
+
+# mul_a.a mul_a.b mul_b.a ready | mul_a fire give | sum_a fire give | mul_b fire give | sum_b fire give | axpby fire give | occ1 occ3 | busy
+cycles
+1 1 1 1 | 0 0 | 0 0 | 0 0 | 0 0 | 0 0 | 0 0 | 0    # 0: idle
+1 1 1 1 | 1 1 | 1 0 | 1 1 | 1 0 | 0 0 | 0 0 | 1    # 1: mul_a pushes; mul_a fires 0 (gives); mul_b pushes; mul_b fires 0 (gives); sum_a fires 0; sum_b fires 0
+1 1 1 1 | 1 1 | 1 0 | 1 1 | 1 0 | 0 0 | 0 0 | 1    # 2: mul_a pushes; mul_a fires 1 (gives); mul_b pushes; mul_b fires 1 (gives); sum_a fires 1 (gives); sum_b fires 1 (gives)
+1 1 1 1 | 1 1 | 1 1 | 1 1 | 1 1 | 0 0 | 1 1 | 1    # 3: mul_a pushes; mul_a fires 2 (gives); mul_b pushes; mul_b fires 2 (gives); sum_a pushes; sum_a fires 2; sum_b pushes; sum_b fires 2
+1 1 1 1 | 1 1 | 1 0 | 1 1 | 1 0 | 1 1 | 0 0 | 1    # 4: mul_a pushes; mul_a fires 3 (gives); mul_b pushes; mul_b fires 3 (gives); sum_a fires 3 (gives); sum_b fires 3 (gives); axpby pushes; axpby fires 0 (gives)
+1 1 1 1 | 1 1 | 1 1 | 1 1 | 1 1 | 0 0 | 1 1 | 1    # 5: mul_a pushes; mul_a fires 4 (gives); mul_b pushes; mul_b fires 4 (gives); sum_a pushes; sum_a fires 4; sum_b pushes; sum_b fires 4
+1 1 1 1 | 1 1 | 1 0 | 1 1 | 1 0 | 1 1 | 0 0 | 1    # 6: mul_a pushes; mul_a fires 5 (gives); mul_b pushes; mul_b fires 5 (gives); sum_a fires 5 (gives); sum_b fires 5 (gives); axpby pushes; axpby fires 1 (gives)
+1 1 1 1 | 0 0 | 0 1 | 0 0 | 0 1 | 0 0 | 1 1 | 1    # 7: sum_a pushes; sum_b pushes
+1 1 1 1 | 0 0 | 0 0 | 0 0 | 0 0 | 1 1 | 0 0 | 1    # 8: axpby pushes; axpby fires 2 (gives)
+1 1 1 1 | 0 0 | 0 0 | 0 0 | 0 0 | 0 0 | 0 0 | 0    # 9: idle
+1 1 1 1 | 0 0 | 0 0 | 0 0 | 0 0 | 0 0 | 0 0 | 0    # 10: idle

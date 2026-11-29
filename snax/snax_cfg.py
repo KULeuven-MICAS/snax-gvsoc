@@ -156,10 +156,11 @@ or both snax_streamer_cfg and snax_streamer_sets); a
 target refuses what it cannot model with CfgTargetError (a datapath not in
 the registry, a TreeAccumulate op other than add, a unit CSR other than a
 fold's JOB_BEATS, a latency or span other than its datapath's, and SnaxGroup's
-shape with snax-forge's codes and wording: gen.chain, a group whose links are
-not a chain in unit order with the last unit's output the only outer one, or
-with a fork the chains it joins, each forward in unit order with only its
-sink's output outer (and then its JOBS_<SINK>, one per chain, CfgSlotError);
+shape with snax-forge's codes and wording: gen.chain, a group whose links do
+not each go forward in unit order, one out of a unit at most, with only the
+outputs no link takes outer: chains, each a tree of links into its sink (a
+join), joined by forks when there are several (and then its JOBS_<SINK>, one
+per chain, CfgSlotError);
 gen.span, a unit of span > 1 fed by the streamer, but for its seed; gen.seed, a
 seed on another datapath, of more than 1 lane, another dtype than its
 output's, or on a link). The datapath block before accelerator.json
@@ -598,19 +599,18 @@ class Group:
         return [c.name for c in self.csrs if c.access == 'rw' and c.name != 'START']
 
     def chains(self) -> list:
-        """Its chains, each its units' names from head to sink along its links, in the order
-        of their sinks among its units (one for a group no fork joins)."""
+        """Its chains, each the names of the units whose links lead to one sink, in unit order
+        (the sink last, links going forward), in the order of their sinks among its units (one
+        for a group no fork joins)."""
         nxt = {k.from_.split('.')[0]: k.to.split('.')[0] for k in self.links}
-        prev = {b: a for a, b in nxt.items()}
-        out = []
-        for u in self.units:
-            if u.name in nxt:
-                continue
-            chain = [u.name]
-            while chain[0] in prev:
-                chain.insert(0, prev[chain[0]])
-            out.append(chain)
-        return out
+
+        def sink(u):
+            while u in nxt:
+                u = nxt[u]
+            return u
+
+        names = [u.name for u in self.units]
+        return [[u for u in names if sink(u) == s] for s in names if s not in nxt]
 
     @property
     def rw(self) -> list:
@@ -1424,32 +1424,26 @@ def _check_links(node: _Node, acc: Accelerator):
                  f'{want}, in group, unit and port order')
 
     # SnaxGroup's shape, with snax-forge's codes and wording (its gen/accelerator.py's
-    # _check_chain): gen.chain, a chain in unit order whose last unit's output alone is outer,
-    # or with a fork the chains it joins, each forward in unit order with its sink's
-    # output outer; gen.span, a unit of span > 1 reads from a link
+    # _check_chain): gen.chain, links each forward in unit order, at most one out of a unit,
+    # and an outer output on exactly the units no link leaves: chains, each a tree of links
+    # into its sink (a join), joined by forks (gen.group); gen.span, a unit of span > 1 reads
+    # from a link
     for g in acc.groups:
         names = [u.name for u in g.units]
         hops = [(k.from_.split('.')[0], k.to.split('.')[0]) for k in g.links]
         outs = {u.name: [f'{u.name}.{p}' for p, d in dirs_of(u).items() if d == 'out']
                 for u in g.units}
-        forked = [{x.split('.')[0] for x in f} & set(names) for f in acc.forks]
-        if not any(len(f) > 1 for f in forked):
-            chain = sorted(hops) == sorted(zip(names, names[1:]))
-            for k, u in enumerate(g.units):
-                outer_out = [p for p in outs[u.name] if p not in linked]
-                chain = chain and bool(outer_out) == (k == len(g.units) - 1)
-        else:
-            at = {u: k for k, u in enumerate(names)}
-            froms, tos = [a for a, _ in hops], [b for _, b in hops]
-            chain = (len(set(froms)) == len(froms) and len(set(tos)) == len(tos)
-                     and all(at[a] < at[b] for a, b in hops))
-            for u in names:
-                outer_out = [p for p in outs[u] if p not in linked]
-                chain = chain and bool(outer_out) == (u not in froms)
+        at = {u: k for k, u in enumerate(names)}
+        froms = [a for a, _ in hops]
+        chain = len(set(froms)) == len(froms) and all(at[a] < at[b] for a, b in hops)
+        for u in names:
+            outer_out = [p for p in outs[u] if p not in linked]
+            chain = chain and bool(outer_out) == (u not in froms)
         if not chain:
             raise CfgTargetError(node.file, node.where('groups'),
                 f"gen.chain: accelerator {acc.name}: group {g.name}'s links {hops} over its "
-                f'units {names}: a group is a chain, or chains a fork joins (fork_read)')
+                f'units {names}: a group is chains, each a tree of links into its sink, '
+                'joined by forks (fork_read)')
         want = jobs_names([c[-1] for c in g.chains()])
         if g.jobs != want:
             raise CfgSlotError(node.file, node.where('groups'),

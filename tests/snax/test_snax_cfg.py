@@ -818,12 +818,13 @@ class LinkedGroup(unittest.TestCase):
         self.fails(snax_cfg.CfgSlotError, "gen.link_port:")
 
     def test_gen_chain(self):
-        """The link mac -> sum over the units in the order sum, mac: not a chain in unit order,
-        snax-forge's gen.chain in its words."""
+        """The link mac -> sum over the units in the order sum, mac: a link going back in unit
+        order, snax-forge's gen.chain in its words."""
         self.acc["accelerators"][0]["groups"][0]["units"].reverse()
         self.fails(snax_cfg.CfgTargetError,
                    "gen.chain: accelerator dot: group dot's links [('mac', 'sum')] over its units "
-                   "['sum', 'mac']: a group is a chain, or chains a fork joins (fork_read)")
+                   "['sum', 'mac']: a group is chains, each a tree of links into its sink, joined "
+                   "by forks (fork_read)")
 
     def test_a_datapath_is_the_registrys(self):
         self.acc["accelerators"][0]["groups"][0]["units"][0]["datapath"] = "LinkBuffer"
@@ -1091,6 +1092,73 @@ class Fork(unittest.TestCase):
         self.fails(snax_cfg.CfgSlotError, "gen.share: accelerator bicg_types: a fork and shared "
                    "movers in one accelerator; share_ports or fork_read, not both", rw=6)
 
+
+
+# gesummv's one group as a join, at W = 8: x forked to mul_a.b and mul_b.b, each mul (int8 into
+# int32) wired into its sum (TreeAccumulate, JOB_BEATS), both sums linked into one add (one
+# lane), whose result is packed two to a word; CSRs START 0, JOBS 1, sum_a's JOB_BEATS 2,
+# sum_b's 3, STATUS 4, BUSY_COUNTER 5
+def _row(side, offset):
+    return [Unit(f"mul_{side}", "simd", "SimdLanes", {"a": Port("a", "int8", 8, "in"),
+                                                      "b": Port("b", "int8", 8, "in"),
+                                                      "out": Port("out", "int32", 8, "out")},
+                 "int32", {"op": "mul"}, 0, 1, []),
+            Unit(f"sum_{side}", "accumulate", "TreeAccumulate",
+                 {"a": Port("in", "int32", 8, "in"), "out": Port("out", "int32", 1, "out")},
+                 None, {"op": "add"}, 1, 1, [Csr("JOB_BEATS", "rw", offset, 32)])]
+
+
+GESUMMV = description("gesummv_join", Accelerator(
+    "gesummv", ["mul_a.a", ["mul_a.b", "mul_b.b"], "mul_b.a"], ["add.out"],
+    [Group("gesummv", [Csr("START", "rw", 0, 1), Csr("JOBS", "rw", 1, 32),
+                       Csr("STATUS", "ro", 4, 2), Csr("BUSY_COUNTER", "ro", 5, 32)], [
+        *_row("a", 2), *_row("b", 3),
+        Unit("add", "simd", "SimdLanes", {"a": Port("a", "int32", 1, "in"),
+                                          "b": Port("b", "int32", 1, "in"),
+                                          "out": Port("out", "int32", 1, "out", d_out=2)},
+             "int32", {"op": "add"}, 0, 1, []),
+    ], [Link("tmp_a", "mul_a.out", "sum_a.a", 0), Link("tmp1", "sum_a.out", "add.a", 0),
+        Link("tmp_b", "mul_b.out", "sum_b.a", 0), Link("tmp2", "sum_b.out", "add.b", 0)])]))
+GESUMMV_STREAMER = streamer([1, 1, 1], [1])
+
+
+class Join(unittest.TestCase):
+    """A unit fed by two links: the group is one chain, a tree into add, with one JOBS."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.acc = acc_json(GESUMMV)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def group(self):
+        return self.acc["accelerators"][0]["groups"][0]
+
+    def load(self):
+        path = write_design(self.dir, self.acc, GESUMMV_STREAMER, 4, 2)
+        (slot,) = snax_cfg.load(path).cores[0].accelerators
+        return slot.description
+
+    def test_one_chain_one_jobs(self):
+        (g,) = self.load().accelerators[0].groups
+        self.assertEqual(g.chains(), [["mul_a", "sum_a", "mul_b", "sum_b", "add"]])
+        self.assertEqual(g.jobs, ["JOBS"])
+
+    def test_two_links_into_one_port(self):
+        self.group()["links"][3]["to"] = "add.a"
+        with self.assertRaises(snax_cfg.CfgSlotError) as ctx:
+            self.load()
+        self.assertIn("gen.link_port: group gesummv's link tmp2: port add.a is on another link "
+                      "too", ctx.exception.why)
+
+    def test_a_link_going_back(self):
+        units = self.group()["units"]
+        units.insert(0, units.pop())  # add first: tmp1 and tmp2 go back in unit order
+        with self.assertRaises(snax_cfg.CfgTargetError) as ctx:
+            self.load()
+        self.assertIn("gen.chain: accelerator gesummv: group gesummv's links", ctx.exception.why)
 
 # bicg_v4_1, snax-forge's generator's at 64 x 64, W 4, R 8 in two strips: q's
 # sum (T 8) seeded from q, carried (CARRY), s's Mac a bank of 8 rows (ROWS 4 bits) with r held
