@@ -1,0 +1,42 @@
+[
+ {
+  "mark": 1,
+  "kind": "dma_in",
+  "label": "dma load_A"
+ },
+ {
+  "mark": 2,
+  "kind": "dma_in",
+  "label": "dma load_x"
+ },
+ {
+  "mark": 3,
+  "kind": "dma_in",
+  "label": "dma load_B"
+ },
+ {
+  "mark": 4,
+  "kind": "streamer_config",
+  "label": "streamer config gesummv"
+ },
+ {
+  "mark": 5,
+  "kind": "acc_config",
+  "label": "acc config gesummv"
+ },
+ {
+  "mark": 6,
+  "kind": "run",
+  "label": "run gesummv"
+ },
+ {
+  "mark": 7,
+  "kind": "dma_out",
+  "label": "dma store_out"
+ },
+ {
+  "mark": 8,
+  "kind": "check",
+  "label": "check"
+ }
+]
