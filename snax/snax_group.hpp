@@ -20,10 +20,15 @@
 // SerialAccumulate's lanes) and, per run, its T: a result every T-th firing
 // (a fold's JOB_BEATS or params.T; 1 for a unit without a fold). Each unit's
 // outer inputs, if any, come from the streamer. A group is one or more
-// chains, each a path of links from a head to a sink, the unit without an
-// out-edge, which owns one outer output: configure() refuses a unit with two
-// out-edges or two in-edges (a fork or a join of links), a cycle, and chains
-// no fork joins. Chains meet only at a forked outer input, one
+// chains, each the units whose links lead to a sink, the unit without an
+// out-edge, which owns one outer output. A unit may take links on several
+// of its inputs (a join, one link an input): its input has a beat when every
+// one offers, and each producer gives one result a firing of it, so a chain
+// is a tree of links ending at its sink; branches into a join behind one fork
+// fire alike (LOWER checks it), one with a shorter latency waiting, frozen,
+// for the other. configure() refuses a unit with two out-edges (a fork of
+// links), two links into one input, a cycle, and chains no fork joins.
+// Chains meet only at a forked outer input, one
 // reader's for the heads of several chains (each of span 1): its beat is
 // taken only when every one of them fires, so a head that would fire waits
 // while another cannot (step() decides the cycle again with it blocked, as
@@ -292,13 +297,21 @@ public:
                     (units[k].held ? ", held inputs" : "") + "; a bank has one row or more, is a "
                     "chain's sink, and a hold counts its rows";
             }
-            if (outs[k].size() > 1 || ins[k].size() > 1)
+            if (outs[k].size() > 1)
             {
-                bool fork = outs[k].size() > 1;
-                return "unit " + std::to_string(k) + " has " +
-                    std::to_string(fork ? outs[k].size() : ins[k].size()) +
-                    (fork ? " out-edges (a fork)" : " in-edges (a join)") +
-                    ": a chain has neither";
+                return "unit " + std::to_string(k) + " has " + std::to_string(outs[k].size()) +
+                    " out-edges (a fork of links): a unit gives its results to one link";
+            }
+            for (size_t a = 0; a < ins[k].size(); a++)
+            {
+                for (size_t b = a + 1; b < ins[k].size(); b++)
+                {
+                    if (links[ins[k][a]].to_input == links[ins[k][b]].to_input)
+                    {
+                        return "unit " + std::to_string(k) + ": two links into its input " +
+                            std::to_string(links[ins[k][a]].to_input) + "; each input has one";
+                    }
+                }
             }
         }
         // Kahn's order, the lowest index first among the units ready
@@ -343,16 +356,20 @@ public:
         {
             return "the outer outputs' units: each chain's sink owns one, and only it";
         }
-        // Each unit's chain: the output its path of links ends at
+        // Each unit's chain: the output its path of links ends at (a join's producers all
+        // end at its sink)
         std::vector<int> chain(n, 0);
         for (size_t o = 0; o < mine.size(); o++)
         {
-            for (int k = mine[o];; k = links[ins[k][0]].from)
+            std::vector<int> todo = {mine[o]};
+            while (!todo.empty())
             {
+                int k = todo.back();
+                todo.pop_back();
                 chain[k] = o;
-                if (ins[k].empty())
+                for (int i : ins[k])
                 {
-                    break;
+                    todo.push_back(links[i].from);
                 }
             }
         }

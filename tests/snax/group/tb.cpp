@@ -43,7 +43,7 @@
 // bank row against y = A^T t, t broadcast from the link's hold register.
 // A forkbuf line is a fork link (the case's occupancy columns after the
 // links'); a unit's inputs are its outer ones but its seed, its fork links',
-// its link's, then its seed.
+// its links' in line order (a join's), then its seed.
 //
 //   tb CASE...
 //
@@ -436,8 +436,8 @@ static bool parse(const std::string &path, Case &c)
         return false;
     }
     valid_columns(c);
-    // A unit's inputs: its outer ones but its seed, then its fork links', then its link's,
-    // then its seed
+    // A unit's inputs: its outer ones but its seed, then its fork links', then its links' in
+    // line order (a join's), then its seed
     for (size_t k = 0; k < c.units.size(); k++)
     {
         int next = c.units[k].inputs - (int)c.units[k].seed;
