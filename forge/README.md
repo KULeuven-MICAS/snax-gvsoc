@@ -39,6 +39,8 @@ One folder per integration feature (snax-forge's D195), each at the smallest siz
 | `bicg_v4_1` | the one pass in two strips of a bank of R = 4 rows, q's seed carried from the first strip to the second (`CARRY`), A and p sliced 2 from a word, q packed 2 to a word |
 | `atax_v4` | atax's one group at M = 4, N = 8, W = 4: t = A x from the sum over a held link into the `Mac` bank's broadcast `b` (R = 2 rows, `ROWS`), A read once and forked to `mul.a` and through a fork link of depth 4 to `mac.a` (`fork_links`), y = Aᵀ t; A and x sliced 2 from a word |
 | `gesummv_v4` | a join at N = 16, W = 8: x read once and forked to two dot rows (`mul` → `sum` over wires), both sums linked into one `axpby` by buffers of depth 1 (`tmp1_sum` to `axpby.a`, `tmp3_sum` to `axpby.b`), one group with one `JOBS`, α and β from CSRs, y packed 2 to a word |
+| `blur_rows_v1_w1` | the row blur alone at 16 × 16, W = 1 (axpbypcz on uint8, one lane): one stream of Y, sliced 8 from a word (`d_in`), cut by a halo link (`halos`, its module `<tag>_Y_halo`) into the taps `rowblur.a`, `b` and `c`, H = 2 beats held, filled at START and its last two windows flushed by the link; the output packed 8 to a word |
+| `gray_blur_threshold_v2` | two accelerators of one group each at 16 × 16, W = 8: `rows`, gray (axpbypcz with three k) linked by a buffer of depth 1 into the row blur's halo (`y`, a halo fed by a link, its module `<tag>_y_halo` beside the link's buffer `<tag>_y`), and `cols`, the column blur linked by a buffer of depth 1 into the threshold (k from its CSR `K`); only x and T go through L1 |
 
 ## Refreshing a folder
 
