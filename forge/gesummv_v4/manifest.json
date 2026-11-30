@@ -1,0 +1,31 @@
+{
+ "design": "gesummv_v4",
+ "design_point": "out/design/gesummv_v4/design_point.json",
+ "symbols": {"N": 16},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_gesummv_v4_streamer_gesummv.hjson", "accelerator.json", "include/streamer_gesummv_csr_addr_map.h", "include/gesummv_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0/group_gesummv",
+ "csrs": {
+  "streamers": [
+   {"name": "gesummv", "first": 960, "last": 988, "trace": "snax_acc0/streamer_gesummv"}
+  ],
+  "accelerator": {
+   "GESUMMV_RW_START": 989,
+   "GESUMMV_RW_JOBS": 990,
+   "GESUMMV_RW_SUM_JOB_BEATS": 991,
+   "GESUMMV_RW_SUM_1_JOB_BEATS": 992,
+   "GESUMMV_RW_AXPBY_K1": 993,
+   "GESUMMV_RW_AXPBY_K2": 994,
+   "GESUMMV_RO_STATUS": 995,
+   "GESUMMV_RO_BUSY_COUNTER": 996
+  }
+ },
+ "tasks": [
+  {
+   "name": "tmp2_mult_gesummv",
+   "beats": 32,
+   "csrs": {"JOBS": 16, "SUM_JOB_BEATS": 2, "SUM_1_JOB_BEATS": 2}
+  }
+ ]
+}

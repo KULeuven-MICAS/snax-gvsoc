@@ -77,12 +77,15 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
           formula_total=None, comment=(), data=None, d_out=1, d_in=(), links=None, forks=(),
           fork_links=(), halos=()):
     # A chain: link k joins unit k to unit k + 1's only input; or ``links`` as (from, to,
-    # depth) with ``forks`` for a group of several chains
+    # depth) with ``forks`` for a group of several chains, each link into its consumer's next
+    # input in line order (a join's, as tb.cpp numbers them)
     if links is None:
         links = [{"from": units[k][0], "to": units[k + 1][0], "to_input": 0, "depth": d}
                  for k, d in enumerate(depths)]
     else:
-        links = [{"from": x[0], "to": x[1], "to_input": 0, "depth": x[2],
+        fed = {}
+        links = [{"from": x[0], "to": x[1], "to_input": fed.setdefault(x[1], []).append(x)
+                  or len(fed[x[1]]) - 1, "depth": x[2],
                   **({"hold": True} if len(x) > 3 and x[3] else {})} for x in links]
         depths = [e["depth"] for e in links]
     # a fork's buffered branch (fork, consumer, depth): its occupancy after the links'
@@ -344,6 +347,48 @@ def fork_cases():
                    "seeds are there"], **both)
 
 
+def join_cases():
+    """gesummv's one group: x forked to two dot rows, mul_a (SimdLanes, A x) -> a wire -> sum_a
+    (TreeAccumulate, T 2) and mul_b (B x) -> sum_b, both sums linked into axpby (SimdLanes, one
+    lane: y = alpha tmp1 + beta tmp2), its first input sum_a's, its second sum_b's. N = 2 W:
+    a row is 2 beats, JOBS 3 rows. Inputs A, x (forked to both muls) and B."""
+    units = [("mul_a", "SimdLanes", 0, 1, 2), ("sum_a", "TreeAccumulate", 1, 1, 0),
+             ("mul_b", "SimdLanes", 0, 1, 2), ("sum_b", "TreeAccumulate", 1, 1, 0),
+             ("axpby", "SimdLanes", 0, 1, 0)]
+    fork = [[("mul_a", 1), ("mul_b", 1)]]
+    jobs, ts = 3, [1, 2, 1, 2, 1]
+
+    def links(d_a=0, d_b=0):
+        return [("mul_a", "sum_a", 0), ("sum_a", "axpby", d_a), ("mul_b", "sum_b", 0),
+                ("sum_b", "axpby", d_b)]
+
+    every = dict(valid=lambda c: (1, 1, 1), forks=fork)
+    for d, form in ((0, "wires"), (1, "buffers of depth 1")):
+        write(f"join_d{d}", f"gesummv's one group, both sums into the axpby over {form}, "
+              f"JOBS {jobs}", units, None, jobs, ts, links=links(d, d), **every,
+              comment=["both rows give in the same cycle: the axpby fires on each; the run is "
+                       "a dot row's and the axpby's" + (" and the buffer's cycle" if d else "")])
+    write("join_one_buffer", f"gesummv's one group, sum_a's link a buffer of depth 1, sum_b's a "
+          f"wire, JOBS {jobs}", units, None, jobs, ts, links=links(1, 0), **every,
+          comment=["sum_a's beat shows the cycle after its push: sum_b holds its row a cycle, "
+                   "so mul_b cannot give and the fork waits: a cycle a row"])
+    write("join_x_late", "the join, wires, x missing in cycles 2 and 3", units, None, jobs, ts,
+          links=links(), valid=lambda c: (1, 0 if c in (2, 3) else 1, 1), forks=fork,
+          comment=["neither mul fires (stall_in)"])
+    write("join_b_late", "the join, wires, B missing in cycles 2 and 3", units, None, jobs, ts,
+          links=links(), valid=lambda c: (1, 1, 0 if c in (2, 3) else 1), forks=fork,
+          comment=["mul_b cannot fire, so mul_a waits for its fork"])
+    write("join_backpressure", "the join, wires, y's writer not ready in cycles 3 to 5", units,
+          None, jobs, ts, links=links(), valid=lambda c: (1, 1, 1),
+          ready=lambda c: 0 if c in (3, 4, 5) else 1, forks=fork,
+          comment=["the axpby holds (stall_out), so both sums hold their rows and the fork "
+                   "waits"])
+    write("join_two_readers", "the join without a fork: x read twice, mul_a's x missing in "
+          "cycles 1 to 3", units, None, jobs, ts, links=links(),
+          valid=lambda c: (1, 0 if c in (1, 2, 3) else 1, 1, 1),
+          comment=["sum_b's first row waits, frozen, for sum_a's; mul_b then holds"])
+
+
 def bank_cases():
     """A banked Mac with its r held: rows outer, each row of A N/W = ROWS beats,
     beat b into bank row b mod ROWS; a job of M rows gives ROWS results, one on each of its
@@ -529,6 +574,7 @@ def main():
     pack_cases()
     slice_cases()
     fork_cases()
+    join_cases()
     bank_cases()
     halo_cases()
     print("T, J | " + " | ".join(f"dot {v}" for v in VARIANTS))

@@ -41,9 +41,13 @@ judged at the units owning the outer outputs: stall_out (one is frozen) > busy (
 reads or is in its II gap) > stall_in (a unit with outer inputs wants to fire and one has no
 beat) > flush.
 
-A group is one or more chains: each a path of units joined by links, from a head to a
-sink that owns one outer output; a unit with two out-edges (a fork) or two in-edges (a join)
-or a cycle is refused (GroupError), as snax_cfg.py's ``gen.chain``. Chains meet only at a
+A group is one or more chains: each the units whose links lead to one sink, which owns one
+outer output. A unit may take links on several of its inputs (a join, one link an input): its
+input has a beat when every one offers, and each producer gives one result a firing of it, so
+a chain is a tree of links ending at its sink. A unit with two out-edges (a fork of links),
+two links into one input or a cycle is refused (GroupError), as snax_cfg.py's ``gen.chain``.
+Branches into a join behind one fork fire alike (LOWER checks it, as for a fork's heads);
+one with a shorter latency waits, frozen, for the other. Chains meet only at a
 fork of an outer input, ``forks``: lists of ``(unit, j)``, unit's j-th outer input, each a
 head's and none a seed or of a unit of span > 1. One reader gives such an input to every
 member: in valid(c) it appears once, at its first member's place, and its beat is taken only
@@ -117,24 +121,27 @@ class GroupRule:
         self.ins = [[i for i, e in enumerate(self.links) if e["dst"] == k] for k in range(n)]
         self.outs = [[i for i, e in enumerate(self.links) if e["src"] == k] for k in range(n)]
         for k, u in enumerate(units):
-            for edges, what in ((self.outs[k], "out-edges (a fork)"),
-                                (self.ins[k], "in-edges (a join)")):
-                if len(edges) > 1:
-                    raise GroupError(f"unit {u['name']} has {len(edges)} {what}: a chain has "
-                                     "neither")
+            if len(self.outs[k]) > 1:
+                raise GroupError(f"unit {u['name']} has {len(self.outs[k])} out-edges (a fork "
+                                 "of links): a unit gives its results to one link")
+            fed = [self.links[i].get("to_input", 0) for i in self.ins[k]]
+            if len(set(fed)) < len(fed):
+                raise GroupError(f"unit {u['name']}: two links into its input "
+                                 f"{max(fed, key=fed.count)}; each input has one")
         self.order = self._topological()
         sinks = [k for k in range(n) if not self.outs[k]]
         names = [output] if isinstance(output, str) else output
         self.outputs = sinks if names is None else [index[x] for x in names]
         self.output = self.outputs[0]
-        # each unit's chain: the output its path of links ends at
+        # each unit's chain: the output its path of links ends at (a join's producers all
+        # end at its sink)
         self.chain = [None] * n
         for o, k in enumerate(sinks):
-            while True:
+            todo = [k]
+            while todo:
+                k = todo.pop()
                 self.chain[k] = o
-                if not self.ins[k]:
-                    break
-                k = self.links[self.ins[k][0]]["src"]
+                todo += [self.links[i]["src"] for i in self.ins[k]]
         if names is not None and sorted(self.outputs) != sinks:
             raise GroupError(f"outputs {list(names)}: each chain's sink owns one, "
                              + ", ".join(units[k]["name"] for k in sinks))

@@ -84,9 +84,10 @@
 //              input it feeds (an index in its inputs, one left ""); depth, 0 a
 //              wire, >= 1 a buffer (a LinkBuffer of that many beats); hold,
 //              optional, true into a held input (a buffer of one-lane beats,
-//              taken once a bank row). The edges are chains, joined by the
-//              forked inputs: SnaxGroupRule refuses a fork or a join of links,
-//              and chains no fork joins
+//              taken once a bank row). The edges are chains, each a tree of
+//              links ending at its sink (a join, one link an input), joined by
+//              the forked inputs: SnaxGroupRule refuses a fork of links, two
+//              links into one input, and chains no fork joins
 //   fork_links optional: a fork's buffered branches, each an object: fork, the
 //              forked input's port name (its reader's); to and to_input, the
 //              consumer (after every unit of the fork) and its input left "";

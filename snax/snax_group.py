@@ -41,7 +41,8 @@ class SnaxGroup(gvsoc.systree.Component):
         names), to_input (the consumer's input it feeds, an index in its
         inputs), depth (0 a wire, >= 1 a buffer) and hold (optional, true:
         a buffer into a bank's held broadcast input, popped once a row).
-        Chains joined by forked inputs, no fork or join of links.
+        Chains, each a tree of links into its sink (a join: links on several
+        inputs of a unit), joined by forked inputs; no fork of links.
     fork_links : list[dict]
         Optional, a fork's buffered branches, each fork (the forked input's port name,
         its reader's), to and to_input (the consumer, after the fork's units,

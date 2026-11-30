@@ -56,7 +56,7 @@ class Dot(unittest.TestCase):
 
 class Refused(unittest.TestCase):
     def test_a_fork(self):
-        with self.assertRaisesRegex(GroupError, r"unit a has 2 out-edges \(a fork\)"):
+        with self.assertRaisesRegex(GroupError, r"unit a has 2 out-edges \(a fork of links\)"):
             GroupRule([unit("a"), unit("b", inputs=0), unit("c", inputs=0)],
                       [link("a", "b"), link("a", "c")])
 
@@ -67,6 +67,10 @@ class Refused(unittest.TestCase):
     def test_two_chains(self):
         with self.assertRaisesRegex(GroupError, "the chains ending at a and at b: no fork joins them"):
             GroupRule([unit("a"), unit("b")], [])
+
+    def test_two_links_into_one_input(self):
+        with self.assertRaisesRegex(GroupError, "c: two links into its input 0; each input has one"):
+            GroupRule([unit("a"), unit("b"), unit("c", inputs=0)], [link("a", "c"), link("b", "c")])
 
     def test_an_unknown_unit(self):
         with self.assertRaisesRegex(GroupError, "no unit c"):
@@ -102,6 +106,96 @@ class Fork(unittest.TestCase):
                      mac.run(1, [4], lambda c: (1, 1), lambda c: 1, 32)[1]]
             with self.subTest(depth=depth):
                 self.assertEqual(end, max(alone))
+
+
+class Join(unittest.TestCase):
+    """gesummv's one group: x forked to two dot rows (mul -> sum, T = N // W beats a row), both
+    sums linked into one axpby (y = alpha tmp1 + beta tmp2), one sum a row each."""
+
+    T, ROWS = 8, 4
+
+    def group(self, d1=0, d2=0, l2=1, forked=True):
+        us = [unit("mul_a"), unit("sum_a", L=1, inputs=0), unit("mul_b"),
+              unit("sum_b", L=l2, inputs=0), unit("axpby", L=1, inputs=0)]
+        links = [link("mul_a", "sum_a"), link("sum_a", "axpby", d1, 0),
+                 link("mul_b", "sum_b"), link("sum_b", "axpby", d2, 1)]
+        return GroupRule(us, links, forks=[[("mul_a", 1), ("mul_b", 1)]] if forked else ())
+
+    def beats(self):
+        return [1, self.T, 1, self.T, 1]
+
+    def go(self, g, valid=None, ready=lambda c: 1, cycles=400):
+        n = 3 if g.forks else 4
+        return g.run(self.ROWS, self.beats(), valid or (lambda c: (1,) * n), ready, cycles)
+
+    def test_one_chain_one_jobs(self):
+        g = self.group()
+        self.assertEqual(g.outputs, [4])
+        self.assertEqual(g.chain, [0] * 5)
+        rows = self.ROWS * self.T
+        self.assertEqual(g.firings_per_run(self.ROWS, self.beats()),
+                         [rows, rows, rows, rows, self.ROWS])
+
+    def test_wires_run_as_one_dot_row_and_the_axpby(self):
+        # every input there: the dots' ROWS * T beats, sum's latency, then the axpby's
+        dot = GroupRule([unit("mul"), unit("sum", L=1, inputs=0)], [link("mul", "sum")])
+        alone = dot.run(self.ROWS, [1, self.T], lambda c: (1, 1), lambda c: 1, 400)[1]
+        rows, end = self.go(self.group())
+        self.assertEqual(end, alone + 1)
+        self.assertEqual(sum(r[2][4][0] for r in rows), self.ROWS)
+        self.assertFalse(any(r[5] == "stall_out" for r in rows))
+
+    def test_buffers_on_both_sides_add_a_cycle(self):
+        _, wires = self.go(self.group())
+        for d in (1, 2):
+            with self.subTest(d=d):
+                rows, end = self.go(self.group(d, d))
+                self.assertEqual(end, wires + 1)
+                self.assertEqual(sum(r[2][4][0] for r in rows), self.ROWS)
+
+    def test_a_buffer_on_one_side_costs_a_cycle_a_row(self):
+        # a buffer's beat shows the cycle after its push: one branch a cycle later, so the
+        # other's sum waits a cycle a row, frozen, and holds the fork
+        _, wires = self.go(self.group())
+        for d1, d2 in ((1, 0), (0, 1)):
+            with self.subTest(d1=d1, d2=d2):
+                self.assertEqual(self.go(self.group(d1, d2))[1], wires + self.ROWS)
+
+    def test_a_longer_branch_stalls_the_other_and_ends(self):
+        # sum_b's latency 3: sum_a's row waits, frozen, and holds x's fork; no deadlock
+        _, wires = self.go(self.group())
+        _, end = self.go(self.group(l2=3))
+        self.assertEqual(end, wires + 2 * self.ROWS)  # the gap, 2 cycles, a row
+        # a buffer as deep as the gap on the short side takes the stalls back
+        _, end = self.go(self.group(d1=2, l2=3))
+        self.assertEqual(end, wires + 2)
+
+    def test_stalls_on_inputs_and_output_end_with_every_firing(self):
+        import random
+        for seed in range(20):
+            rnd = random.Random(seed)
+            v = [tuple(rnd.random() < 0.7 for _ in range(3)) for _ in range(2000)]
+            r = [rnd.random() < 0.6 for _ in range(2000)]
+            for d1, d2 in ((0, 0), (1, 1), (1, 0)):
+                rows, end = self.go(self.group(d1, d2), lambda c: v[c], lambda c: r[c], 2000)
+                with self.subTest(seed=seed, d1=d1, d2=d2):
+                    self.assertIsNotNone(end)
+                    fired = [sum(x[2][k][0] for x in rows) for k in range(5)]
+                    self.assertEqual(fired, self.group().firings_per_run(self.ROWS, self.beats()))
+
+    def test_a_join_without_a_fork(self):
+        # two readers: each branch stalls on its own; the axpby waits for both
+        rows, end = self.go(self.group(forked=False), lambda c: (1, 1, c % 3 != 0, 1))
+        self.assertIsNotNone(end)
+        self.assertEqual(sum(r[2][4][0] for r in rows), self.ROWS)
+
+    def test_unequal_branches_behind_a_fork_never_end(self):
+        # NB (D189): LOWER refuses this, as for a fork's heads; sum_b's rows of 2 T beats
+        # want mul_b to fire twice as often as mul_a, which the fork never allows
+        g = self.group()
+        _, end = g.run(self.ROWS, [1, self.T, 1, 2 * self.T, 1], lambda c: (1, 1, 1),
+                       lambda c: 1, 2000)
+        self.assertIsNone(end)
 
 
 class ForkRefused(unittest.TestCase):
