@@ -90,8 +90,8 @@
      "links": [
       {"name": "tmp2_prod", "from": "mul.out", "to": "sum.a", "depth": 0},
       {"name": "tmp5_prod", "from": "mul_1.out", "to": "sum_1.a", "depth": 0},
-      {"name": "tmp1_sum", "from": "sum.out", "to": "axpby.a", "depth": 0},
-      {"name": "tmp3_sum", "from": "sum_1.out", "to": "axpby.b", "depth": 0}
+      {"name": "tmp1_sum", "from": "sum.out", "to": "axpby.a", "depth": 1},
+      {"name": "tmp3_sum", "from": "sum_1.out", "to": "axpby.b", "depth": 1}
      ]
     }
    ]
