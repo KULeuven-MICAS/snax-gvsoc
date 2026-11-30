@@ -92,6 +92,13 @@
 //              consumer (after every unit of the fork) and its input left "";
 //              depth >= 1, the LinkBuffer the fork's taken beats enter, one an
 //              entry, popped by the consumer's firings (snax_group.hpp)
+//   halos      optional: the halo links, each an object: to, the unit;
+//              taps, its inputs in tap order (indices in its inputs), the
+//              first the stream's (an outer port, maybe sliced, or one a link
+//              feeds), the others left "" and fed by the halo alone; held, H,
+//              the beats its HaloLink holds. The link takes the stream's beat
+//              on the rule's load (the source moved or popped only on its pop,
+//              zeros in the flush) and gives tap t to inputs[taps[t]]
 //   csr_base   the group's first CSR, for the trace
 //
 // Ports:
@@ -189,6 +196,7 @@ private:
         long word_id = -1;
         bool broadcast = false;
         bool hold = false;      // held for a bank row: moved on the rule's take
+        int halo = -1;          // a halo's source: moved (or popped) on the halo's pop
         SnaxType type = {64, true};
         int lanes = 1;
         std::vector<uint64_t> wide;
@@ -216,7 +224,7 @@ private:
     std::vector<std::vector<size_t>> unit_ins;   // per unit, its outer inputs (in_itf indices)
     // cycle_handler's, sized once: per unit whether its outer inputs have a beat and its outer
     // output room, its outer inputs' beats
-    std::vector<bool> inputs, seeds, holds, room;
+    std::vector<bool> inputs, seeds, holds, halo_in, room;
     std::vector<std::vector<const uint64_t *>> outer;
     std::vector<uint32_t> fixed_t;      // per unit: its t, 0 from the start
     std::vector<int> bank_rows;         // per unit: its bank's rows R, 1 without
@@ -709,6 +717,103 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         branch_in.push_back(x);
         described += "; " + fork + " to " + to + " through " + std::to_string(e.depth);
     }
+    // The halos: a unit's taps from one stream, its first tap's (an outer input or a link's),
+    // through a HaloLink; the later taps are inputs left "" that the halo feeds
+    js::Config *halo_prop = this->get_js_config()->get("halos");
+    std::vector<js::Config *> halo_list = halo_prop ? this->props.as_list(halo_prop, "halos")
+        : std::vector<js::Config *>();
+    std::vector<SnaxGroupRule::Halo> halos;
+    for (size_t h = 0; h < halo_list.size(); h++)
+    {
+        std::string w = "halos[" + std::to_string(h) + "]";
+        SnaxGroupRule::Halo x;
+        std::string to = this->props.str_prop(halo_list[h], "to", w);
+        x.to = std::find(names.begin(), names.end(), to) - names.begin();
+        x.held = this->props.int_prop(halo_list[h], "held", w);
+        if (x.to == (int)names.size())
+        {
+            this->trace.fatal("Property %s.to: \"%s\", no unit of the group\n", w.c_str(),
+                to.c_str());
+        }
+        for (js::Config *t : this->props.list_prop(halo_list[h], "taps", w))
+        {
+            x.taps.push_back(this->props.as_int(t, w + ".taps"));
+        }
+        const SnaxDatapathParams &p = params[x.to];
+        int nb_in = p.in_types.size();
+        bool ok = x.taps.size() >= 2 && x.held >= 1 && cfgs[x.to].span == 1 && p.rows == 1;
+        for (size_t t = 0; ok && t < x.taps.size(); t++)
+        {
+            int j = x.taps[t];
+            ok = j >= 0 && j < nb_in && j != (p.seed ? nb_in - 1 : -1) &&
+                std::count(x.taps.begin(), x.taps.end(), j) == 1 &&
+                p.in_types[j].width == p.in_types[x.taps[0]].width &&
+                p.in_types[j].is_signed == p.in_types[x.taps[0]].is_signed;
+            bool open = std::find(linked[x.to].begin(), linked[x.to].end(), j) !=
+                linked[x.to].end();
+            // a later tap is left "" and fed by nothing else; it takes the halo's tap
+            ok = ok && (t == 0 || (open && !fed[x.to][j]++));
+        }
+        if (!ok)
+        {
+            this->trace.fatal("Property %s: taps of unit \"%s\", held %d: a halo gives two or more "
+                "distinct inputs of one type, not the seed, of a unit of span 1 and no bank, the "
+                "later ones left \"\" and fed by no link, H 1 or more\n", w.c_str(), to.c_str(),
+                x.held);
+        }
+        int j0 = x.taps[0];
+        bool from_link = std::find(linked[x.to].begin(), linked[x.to].end(), j0) !=
+            linked[x.to].end();
+        x.input = -1;
+        if (!from_link)
+        {
+            // its outer source: its place among the unit's outer inputs
+            size_t o = 0;
+            for (int j = 0; j < j0; j++)
+            {
+                o += std::find(linked[x.to].begin(), linked[x.to].end(), j) == linked[x.to].end();
+            }
+            OuterIn &src = this->in_itf[this->unit_ins[x.to][o]];
+            if (src.units.size() > 1 || src.seed || src.hold || src.broadcast)
+            {
+                this->trace.fatal("Property %s.taps[0]: the unit's input %d is forked, a seed, "
+                    "held or a broadcast; a halo's stream is its own, W lanes a beat\n", w.c_str(),
+                    j0);
+            }
+            src.halo = h;
+            x.input = o;
+        }
+        else if (!fed[x.to][j0])
+        {
+            this->trace.fatal("Property %s.taps[0]: units[%d].inputs[%d] is \"\" and no link feeds "
+                "it\n", w.c_str(), x.to, j0);
+        }
+        SnaxDatapathParams b;
+        b.taps = x.taps.size();
+        b.lanes = p.lanes;
+        b.in_types = {p.in_types[j0]};
+        b.out_type = p.in_types[j0];
+        b.op_type = p.in_types[j0];
+        std::string why;
+        std::unique_ptr<SnaxDatapath> link = snax_datapath_new("HaloLink", b, &why);
+        if (!link)
+        {
+            this->trace.fatal("Property %s: HaloLink: %s\n", w.c_str(), why.c_str());
+        }
+        for (int j : x.taps)
+        {
+            if (this->data.units[x.to]->in_words[j] != link->in_words[0])
+            {
+                this->trace.fatal("Property %s: the halo's beat is %d words, units[%d].inputs[%d] "
+                    "takes %d\n", w.c_str(), link->in_words[0], x.to, j,
+                    this->data.units[x.to]->in_words[j]);
+            }
+        }
+        this->data.halo_links.push_back(std::move(link));
+        halos.push_back(x);
+        described += "; " + to + "'s halo of " + std::to_string(x.taps.size()) + " taps, H " +
+            std::to_string(x.held) + (from_link ? " from its link" : " from its reader");
+    }
     for (size_t k = 0; k < units.size(); k++)
     {
         for (int i : linked[k])
@@ -740,7 +845,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             }
         }
     }
-    std::string refused = this->rule.configure(cfgs, edges, outputs, forks, branches);
+    std::string refused = this->rule.configure(cfgs, edges, outputs, forks, branches, halos);
     if (!refused.empty())
     {
         this->trace.fatal("Property units, links: %s\n", refused.c_str());
@@ -749,6 +854,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
     this->inputs.assign(units.size(), true);
     this->seeds.assign(units.size(), true);
     this->holds.assign(units.size(), true);
+    this->halo_in.assign(halos.size(), true);
     this->carry_jobs.assign(units.size(), 0);
     this->room.assign(units.size(), true);
     this->outer.assign(units.size(), {});
@@ -1007,11 +1113,16 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
         std::fill(seeds.begin(), seeds.end(), true);
         std::fill(holds.begin(), holds.end(), true);
         // a sliced input's beat is its slicer's word, not the reader's; a forked one's is each
-        // of its units'
+        // of its units'; a halo's source's goes to the rule apart
         for (OuterIn &o : _this->in_itf)
         {
-            std::vector<bool> &has = o.seed ? seeds : o.hold ? holds : inputs;
             bool there = o.slicer.d_in > 1 ? o.slicer.full : _this->probe(o.itf, false);
+            if (o.halo >= 0)
+            {
+                _this->halo_in[o.halo] = there;
+                continue;
+            }
+            std::vector<bool> &has = o.seed ? seeds : o.hold ? holds : inputs;
             for (size_t k : o.units)
             {
                 has[k] = there && has[k];
@@ -1025,7 +1136,7 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
         }
 
         const SnaxGroupRule::Step &step = _this->rule.step(cycle, inputs, seeds, holds,
-            _this->room);
+            _this->halo_in, _this->room);
         _this->total_classes[step.cls]++;
         for (size_t k = 0; k < step.units.size(); k++)
         {
@@ -1051,14 +1162,16 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
         // firing (a seed's on its take, a held input's on its row's first firing), its slice
         // the beat, then takes the reader's word when its slicer was empty or that was its last
         // pop. A broadcast's beat goes to all its unit's lanes. A held input's beat stays until
-        // its next take: the register of its element's width that keeps it for the row.
+        // its next take: the register of its element's width that keeps it for the row. A
+        // halo's source moves (or pops) on the halo's pop: its fill's and its firings' loads
+        // while the stream has beats, none in the flush.
         std::string beats, values;
         bool traced = _this->ev.beats.get_active();
         for (OuterIn &o : _this->in_itf)
         {
             size_t k = o.units[0];
-            bool moved = o.seed ? step.units[k].seed : o.hold ? step.units[k].take
-                : step.units[k].fire;
+            bool moved = o.halo >= 0 ? step.halos[o.halo].pop : o.seed ? step.units[k].seed
+                : o.hold ? step.units[k].take : step.units[k].fire;
             bool sliced = o.slicer.d_in > 1;
             bool open = sliced && o.slicer.open(moved);
             o.id = -1;

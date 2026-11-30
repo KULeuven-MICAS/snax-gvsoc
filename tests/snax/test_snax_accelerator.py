@@ -6,7 +6,8 @@ and the composite built from accelerator.json: one group (forge/vecadd_v1/), dot
 accelerators in two streamer sets (test_snax_cfg's DOT1), dot_v1_1's two groups in one
 (test_snax_cfg.dot_cluster), the two sharing its movers (DOT_SHARED), a
 linked group (dot 4, DOT4), a seeded Mac with a broadcast input (mvt's half 2) and a group of
-two chains on a forked input (bicg_v3, BICG3).
+two chains on a forked input (bicg_v3, BICG3), and the row blur's halo (test_snax_cfg's
+blur_acc).
 Run from snax-gvsoc after `make build` (the composite imports GVSoC's Python from
 install/):
 
@@ -38,7 +39,7 @@ import snax_cfg  # noqa: E402
 from test_snax_cfg import (BICG3, BICG3_STREAMER, BICG4, BICG4_STREAMER, CLUSTER,  # noqa: E402
                            DOT1, DOT4, DOT4_STREAMER, SEEDED_STREAMER, STREAMER, VECADD,
                            VMUL_STREAMER, VSUM_STREAMER, Port, Unit, acc_json, accelerator,
-                           dot1_cluster, dot_cluster, dot_shared_cluster, seeded, seeded_mac,
+                           blur_acc, dot1_cluster, dot_cluster, dot_shared_cluster, seeded, seeded_mac,
                            streamer, write_design)
 
 
@@ -386,6 +387,27 @@ class Built(unittest.TestCase):
         cls = snax_accelerator.SnaxAccelerator.for_slot(slot_of(BICG4, BICG4_STREAMER), 131072)
         self.assertNotIn("fork_links",
                          cls(None, "snax_acc0").components["group_bicg_types"].properties)
+
+
+    def test_halos(self):
+        """The row blur's halo: its later taps "" among its inputs, the halo's taps by
+        index and H, on its reader (sliced at one lane) or behind gray's link; halos only on
+        such a group."""
+        for linked, lanes, d_in, held in ((False, 8, 1, 1), (False, 1, 8, 2), (True, 8, 1, 1)):
+            with self.subTest(linked=linked, lanes=lanes), tempfile.TemporaryDirectory() as tmp:
+                path = write_design(Path(tmp), blur_acc(linked, lanes, d_in), streamer([1], [1]),
+                                    2, 2)
+                (slot,) = snax_cfg.load(path).cores[0].accelerators
+                cls = snax_accelerator.SnaxAccelerator.for_slot(slot, 131072)
+                group = cls(None, "snax_acc0").components[
+                    "group_rowblur" if linked else "unit"].properties
+                blur = group["units"][-1]
+                self.assertEqual(blur["inputs"], ["" if linked else "rowblur_a", "", ""])
+                self.assertEqual(blur["d_in"], [d_in, 1, 1])
+                self.assertEqual(group["halos"], [{"to": "rowblur", "held": held,
+                                                   "taps": [0, 1, 2]}])
+        cls = snax_accelerator.SnaxAccelerator.for_slot(slot_of(BICG4, BICG4_STREAMER), 131072)
+        self.assertNotIn("halos", cls(None, "snax_acc0").components["group_bicg_types"].properties)
 
 
 if __name__ == "__main__":

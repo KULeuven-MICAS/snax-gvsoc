@@ -6,6 +6,7 @@ The rule of `snax/snax_shell.hpp`, the code `SnaxShell` (`snax/snax_shell.cpp`) 
 - **Shared with Chisel.** snax-forge's Chisel specs drive their shell through the same files, from the folder `SNAX_GVSOC_SHELL_CASES` names, so both sides read one set of cases and the format below is the contract between them.
 
 - `tb.cpp` steps `SnaxShellRule` with `snax_group.hpp`'s `SnaxGroupRule` (one unit, no links), wired as GVSoC wires them: the shell's accepted start, but the empty run, starts the unit with JOBS and JOB_BEATS as they stand, and the unit's busy feeds the shell (rising in the start's cycle, falling in the run's last cycle E). Every cycle it takes a held write in E + 1, then the cycle's CSR access, then the unit's step, and compares each access's result and STATUS.
+- **A halo** (D211): a case with a `halo` line is the row blur's group, snax-forge's `blur_rows_v1`: one SimdLanes axpbypcz unit of W uint8 lanes, `(a + 2 b + c) >> 2` at uint16, whose one outer input feeds a HaloLink of T taps (H = ⌈(T − 1)/W⌉ beats held). The tb runs the rule's halo (H fill loads, a load and a firing per source beat, H flush loads of zeros) and the group's datapaths on the case's `data`, through a slicer with `din`, and checks every element pushed against `outs`. `halo.py` writes these cases (numpy's seeded data, each element's blur, the valid ones checked against the kernel's; the cycles from `snax/snax_group_rule.py`); every other case is worked by hand.
 - `run.sh [OBJ_DIR]` builds it into `OBJ_DIR` (default `build/shell`) and runs it on every `cases/*.txt`; exit 1 on any difference.
 
 ## A case file
@@ -17,6 +18,9 @@ Plain text; `#` starts a comment, blank lines are skipped. Header lines, then `c
 | `csrs START JOBS [NAME[:W]...]` | the group's read-write CSRs in CSR order (default `START JOBS`); `JOB_BEATS` among them is the fold's job_beats, otherwise 1; any other name is a unit's scalar (`K1`, `K1_LO`, `K1_HI`), `:W` its width (default `job_width`), sent with every start after the JOB_BEATS |
 | `words W...` | the words a started run (not the empty run) sends the unit, one line per run in order: JOBS, each JOB_BEATS (or 1), then each scalar CSR as it stands |
 | `latency`, `ii`, `inputs` | the unit, as `tests/snax/unit/`'s cases give it (defaults 0, 1, 2) |
+| `halo T W` | the unit is the row blur of W lanes (`inputs 1`), its input the source of a halo link of T taps; JOBS is the source's beats, N, and a run takes N + H cycles with every input there and the output ready |
+| `din D` | with `halo`: the source through a slicer of D pops a word, its valid column the reader's |
+| `data V...`, `outs V...` | with `halo`: the source's elements in stream order (the reader's beats, or its words, low element first), and each pushed beat's W elements in order |
 | `job_width`, `busy_counter_width` | the widths, 1 to 32 (default 32 each): JOBS and JOB_BEATS keep a write's low `job_width` bits, BUSY_COUNTER saturates at 2^`busy_counter_width` − 1; START is 1 bit and reads 0 |
 | `cycles` | the cycle lines follow |
 
@@ -53,6 +57,8 @@ A cycle line: each input's valid and the output's ready (0 or 1), then the cycle
 | `scalar_k1_int64` | a 64-bit scalar as K1_LO at 2 and K1_HI at 3, and an 8-bit K2 at 4 keeping a write's low 8 bits (0x1fe reads 0xfe): STATUS 5, BUSY_COUNTER 6; the start sends JOBS, 1, K1_LO, K1_HI, K2 |
 | `settings_held` | a fold group with K1: while busy, writes to JOBS, JOB_BEATS, K1 and START with bit 0 clear each held until E + 1 and then taken (the next run's words and length show it), a read of JOBS answered at once |
 | `counter_saturates` | at `job_width` 8 a JOBS write of 0x105 keeps 5 and runs 5 jobs; at `busy_counter_width` 2 BUSY_COUNTER reads 0, 1, 2, 3, then 3 held |
+| `halo_w8` | the row blur at W = 8 (H = 1), 3 rows of 13 pixels padded to 16, JOBS 6: a fill load, the firings with their loads, a flush load, the writer not ready three cycles; BUSY_COUNTER 10 |
+| `halo_w1_slice` | the row blur at W = 1 (H = 2) through a slicer of 8 pops a word, 2 rows of 6 pixels padded to 8, JOBS 16: the slicer pops on the halo's pops, none in the flush; BUSY_COUNTER 19 (N + H + the slicer's first take) |
 | `three_inputs` | a unit of three inputs (axpbypcz's): a firing waits for all three valids and the output's ready; STATUS and BUSY_COUNTER as for two |
 
 ## Running
@@ -61,4 +67,4 @@ From snax-gvsoc's root (in the image or on any host with g++ and C++17):
 
     tests/snax/shell/run.sh
 
-It prints `PASS` per case and ends with `16 passed, 0 failed`.
+It prints `PASS` per case and ends with `18 passed, 0 failed`.

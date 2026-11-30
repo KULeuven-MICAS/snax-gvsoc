@@ -231,6 +231,51 @@ class Atax(unittest.TestCase):
                           fork_links=[{"fork": 0, "to": to, "to_input": 0, "depth": depth}])
 
 
+class Halo(unittest.TestCase):
+    """A halo: the row blur's taps from one stream, its link of H beats loaded N + H
+    times a run, the unit firing N times, the run H cycles longer than N alone."""
+
+    def blur(self, held, inputs=1, source=0):
+        return GroupRule([unit("blur", inputs=inputs)], [],
+                         halos=[{"to": "blur", "input": source, "held": held}])
+
+    def test_n_firings_n_plus_h_loads(self):
+        for n, held in ((1, 1), (1, 2), (6, 1), (6, 2), (64, 1), (3, 4)):
+            with self.subTest(n=n, held=held):
+                m = self.blur(held)
+                rows, end = m.run(n, [1], lambda c: (1,), lambda c: 1, n + held + 4)
+                self.assertEqual(sum(r[2][0][0] for r in rows), n)
+                self.assertEqual(sum(x[0] for x in m.loads), n + held)
+                self.assertEqual(end, n + held)  # busy n + H cycles, every one a load
+
+    def test_a_linked_producer_fires_n_times(self):
+        for depth in (0, 1, 2):
+            with self.subTest(depth=depth):
+                m = GroupRule([unit("gray", inputs=1), unit("blur", inputs=0)],
+                              [link("gray", "blur", depth)],
+                              halos=[{"to": "blur", "input": "link", "held": 2}])
+                rows, end = m.run(8, [1, 1], lambda c: (1,), lambda c: 1, 20)
+                self.assertEqual([sum(r[2][k][0] for r in rows) for k in (0, 1)], [8, 8])
+                self.assertEqual(sum(x[0] for x in m.loads), 10)
+                self.assertEqual(end, 10 + (depth > 0))
+
+    def test_refused(self):
+        for kw, text in (({"held": 0}, "holds 1 beat or more"),
+                         ({"inputs": 1, "source": 1}, "not an outer input of its own"),
+                         ({"source": "link"}, "has no in-edge")):
+            held = kw.pop("held", 1)
+            with self.subTest(**kw), self.assertRaisesRegex(GroupError, text):
+                self.blur(held, **kw)
+        with self.assertRaisesRegex(GroupError, "a unit of span 1"):
+            GroupRule([unit("blur", span=2, inputs=1)], [],
+                      halos=[{"to": "blur", "input": 0, "held": 1}])
+        with self.assertRaisesRegex(GroupError, "no unit"):
+            GroupRule([unit("blur", inputs=1)], [], halos=[{"to": "x", "input": 0, "held": 1}])
+        with self.assertRaisesRegex(GroupError, "a second halo"):
+            GroupRule([unit("blur", inputs=2)], [], halos=[
+                {"to": "blur", "input": 0, "held": 1}, {"to": "blur", "input": 1, "held": 1}])
+
+
 def unit_case(path):
     """A unit case's header and its cycle lines: per cycle the input valids, the output's
     ready, then the expected fire, push and busy."""

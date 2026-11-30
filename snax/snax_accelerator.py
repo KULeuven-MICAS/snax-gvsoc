@@ -62,15 +62,17 @@ the producer's and the consumer's names and the consumer's input it feeds,
 its index in that unit's inputs, with hold true into a held port; and its fork links,
 each {fork, to, to_input, depth}: the fork's reader port (`<unit>_<port>`, its first
 port's), the consumer and its input, "" among its inputs (d_in 1: the buffer holds the
-reader's slices), and the buffer's depth.
+reader's slices), and the buffer's depth; and its halos, each {to, taps, held}: the
+unit, its inputs in tap order (indices, the first its stream's, the others "" among its
+inputs) and H, the beats its HaloLink holds.
 """
 
 from dataclasses import dataclass
 
 import gvsoc.systree
 import interco.router as router
-from snax_cfg import (CATALOGUE, DTYPES, SEED, SLOTS, CfgTargetError, dirs_of, scalar_csrs,
-                      streamer_channels)
+from snax_cfg import (CATALOGUE, DTYPES, SEED, SLOTS, CfgTargetError, dirs_of, halo_held,
+                      scalar_csrs, streamer_channels)
 from snax_group import SnaxGroup
 from snax_port_mux import SnaxPortMux
 from snax_shell import SnaxShell
@@ -146,8 +148,9 @@ def component_names(description) -> tuple:
 
 
 def group_units(accelerator, group) -> tuple:
-    """SnaxGroup's units and links properties for group (module doc)."""
+    """SnaxGroup's units, links, fork_links and halos properties for group (module doc)."""
     to = {link.to: link for link in group.links}
+    taps = {t for h in group.halos for t in h.taps[1:]}  # fed by their halo
     frm = {link.from_: link for link in group.links}
     buffered = {k.to: k for k in group.fork_links}
     # a forked port is its fork's first (its reader's), named once for every member
@@ -166,6 +169,7 @@ def group_units(accelerator, group) -> tuple:
         units.append({
             'name': u.name, 'datapath': u.datapath,
             'inputs': ['' if f'{u.name}.{p}' in to or f'{u.name}.{p}' in buffered
+                       or f'{u.name}.{p}' in taps
                        else first.get(f'{u.name}.{p}', f'{u.name}.{p}').replace('.', '_', 1)
                        for p in ins],
             'seed': ins.index(SEED) if SEED in ins else -1,
@@ -198,7 +202,12 @@ def group_units(accelerator, group) -> tuple:
         dst = x.to.split('.', 1)
         fork_links.append({'fork': first[x.to].replace('.', '_', 1), 'to': dst[0],
                            'to_input': ins_of[dst[0]].index(dst[1]), 'depth': x.depth})
-    return units, links, fork_links
+    halos = []
+    for h in group.halos:
+        lanes = accelerator.unit(h.unit).ports[h.taps[0].split('.', 1)[1]].lanes
+        halos.append({'to': h.unit, 'held': halo_held(len(h.taps), lanes),
+                      'taps': [ins_of[h.unit].index(t.split('.', 1)[1]) for t in h.taps]})
+    return units, links, fork_links, halos
 
 
 def mux_ports(accelerator) -> list:
@@ -285,9 +294,9 @@ class SnaxAccelerator(gvsoc.systree.Component):
                        else mux_csr if mux_csr is not None else set_end)
                 csr_mux.o_MAP(shell.i_INPUT(), base=4 * base, size=4 * (end - base))
 
-                units, links, fork_links = group_units(acc, group)
+                units, links, fork_links, halos = group_units(acc, group)
                 comp = SnaxGroup(self, group_names[group.name], units=units, links=links,
-                    fork_links=fork_links, csr_base=base)
+                    fork_links=fork_links, halos=halos, csr_base=base)
                 shell.o_CTRL(comp.i_CTRL())
                 comp.o_BUSY(shell.i_BUSY())
                 self.bind(self, 'mark', comp, 'mark')

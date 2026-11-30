@@ -118,6 +118,19 @@
 // the run line's firings are the head's (the first unit in the topological
 // order).
 //
+// A halo (Halo) gives one stream's beats to a unit's window
+// taps through a HaloLink of H beats: its source is the unit's outer input
+// `input` (its reader's, or its slicer's) or, with input -1, its one in-edge.
+// The link loads N + H times a run, N the unit's firings: load i pops the
+// source when i < N (else it loads zeros, the flush) and fires the unit when
+// i >= H (else it only fills). A fill load needs the source's beat (none in
+// the flush) and no room; a firing load is the unit's firing, which needs the
+// source's beat only while i < N. A link source's beat is popped by the load,
+// not the firing, so a wire's producer gives when the halo loads, and a
+// buffer's take is the load's pop. A fill load is busy; a fill waiting for an
+// outer source is stall_in. The halo's source valid comes apart from the
+// unit's inputs (step()'s halo_inputs); the unit is of span 1 and no bank.
+//
 // SnaxPacker: the outer output's packer, when its d_out results fill one 64-bit
 // word (a one-lane int32 fold at d_out 2, int16 at 4, int8 at 8), placed
 // between the owning unit and its writer as the Chisel's FifoPacker. A run clears
@@ -156,6 +169,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "snax_datapath.hpp"
@@ -205,6 +219,28 @@ public:
         int depth = 1;
     };
 
+    // A halo on unit to: its source the unit's outer input `input` (among its own, in port
+    // order; -1: its one in-edge), its link holding `held` beats (H); taps, the unit's inputs
+    // (indices among all its inputs, for the datapaths; the rule does not read them) in tap
+    // order, the first the source's (module doc)
+    struct Halo
+    {
+        int to = 0;
+        int input = -1;
+        int held = 1;
+        std::vector<int> taps;
+    };
+
+    // What one halo does in a busy cycle: its HaloLink's load; pop, the source's beat taken
+    // (load i < N); zero, a flush load (zeros on its input); fill, a load with no firing
+    struct HaloStep
+    {
+        bool load = false;
+        bool pop = false;
+        bool zero = false;
+        bool fill = false;
+    };
+
     // What one unit does in a busy cycle: its datapath's enables are fire,
     // first, read and lane (snax_datapath.hpp's SnaxEnables; en = fire for a
     // plain Mac's output register)
@@ -238,6 +274,7 @@ public:
         std::vector<UnitStep> units;
         std::vector<LinkStep> links;
         std::vector<LinkStep> fork_links;   // per fork link: a load the fork's taken beat
+        std::vector<HaloStep> halos;        // per halo
         Class cls = FLUSH;
         bool end = false;       // the run's last cycle: idle from the next one
     };
@@ -245,11 +282,11 @@ public:
     // The units, the links between them, the units owning the outer outputs (the chains'
     // sinks, in the order of the start's JOBS and their room; empty: the sinks in unit
     // order), the forks, each the units an outer input's one reader feeds, and the forks'
-    // buffered branches. Returns why the graph is refused, or "" (then the rule is
-    // configured).
+    // buffered branches, and the halos. Returns why the graph is refused, or "" (then the
+    // rule is configured).
     std::string configure(const std::vector<UnitCfg> &units, const std::vector<Link> &links,
         const std::vector<int> &outputs = {}, const std::vector<std::vector<int>> &forks = {},
-        const std::vector<ForkLink> &fork_links = {})
+        const std::vector<ForkLink> &fork_links = {}, const std::vector<Halo> &halos = {})
     {
         size_t n = units.size();
         std::vector<std::vector<int>> ins(n), outs(n), fork_ins(n);
@@ -426,6 +463,51 @@ public:
                     "input";
             }
         }
+        // The halos: one a unit, on a unit of span 1 and no bank, H >= 1, fed by an outer
+        // input of its own or its one in-edge, not held
+        std::vector<int> halo_of(n, -1), halo_edge(links.size(), -1);
+        for (size_t h = 0; h < halos.size(); h++)
+        {
+            const Halo &x = halos[h];
+            std::string what = "halo " + std::to_string(h);
+            if (x.to < 0 || x.to >= (int)n)
+            {
+                return what + ": no unit " + std::to_string(x.to);
+            }
+            if (halo_of[x.to] >= 0)
+            {
+                return what + ": a second halo on unit " + std::to_string(x.to) +
+                    "; a unit takes one";
+            }
+            halo_of[x.to] = h;
+            if (x.held < 1)
+            {
+                return what + ": held " + std::to_string(x.held) +
+                    "; a halo link holds 1 beat or more";
+            }
+            if (units[x.to].span != 1 || units[x.to].rows != 1)
+            {
+                return what + ": unit " + std::to_string(x.to) + " has span " +
+                    std::to_string(units[x.to].span) + ", rows " +
+                    std::to_string(units[x.to].rows) +
+                    "; a halo's taps are wires read in its load's cycle, into a unit of span 1 "
+                    "and no bank";
+            }
+            if (x.input < -1)
+            {
+                return what + ": input " + std::to_string(x.input) + "; an outer input of its own, "
+                    "or -1 for its in-edge";
+            }
+            if (x.input == -1)
+            {
+                if (ins[x.to].empty() || links[ins[x.to][0]].hold)
+                {
+                    return what + ": fed by a link, but unit " + std::to_string(x.to) +
+                        " has no in-edge, or a held one";
+                }
+                halo_edge[ins[x.to][0]] = h;
+            }
+        }
         this->cfg = units;
         this->links = links;
         this->ins = ins;
@@ -437,6 +519,12 @@ public:
         this->fork_links = fork_links;
         this->fork_ins = fork_ins;
         this->holding = holding;
+        this->halos = halos;
+        this->halo_of = halo_of;
+        this->halo_edge = halo_edge;
+        this->hl.assign(halos.size(), 0);
+        this->fills.assign(halos.size(), false);
+        this->stepped.halos.assign(halos.size(), HaloStep());
         this->u.assign(n, UnitState());
         this->l.assign(links.size(), LinkState());
         this->fl.assign(fork_links.size(), LinkState());
@@ -472,6 +560,7 @@ public:
         {
             ls = LinkState();
         }
+        std::fill(this->hl.begin(), this->hl.end(), 0);
         this->runs = 0;
         for (int c = 0; c < NB_CLASSES; c++)
         {
@@ -490,6 +579,7 @@ public:
     const std::vector<Link> &edges() const { return this->links; }
     const std::vector<std::vector<int>> &fork_units() const { return this->forks; }
     const std::vector<ForkLink> &fork_edges() const { return this->fork_links; }
+    const std::vector<Halo> &halo_links() const { return this->halos; }
 
     // Idle in cycle: no run, or the last one ended before it
     bool idle(int64_t cycle) const { return this->span.idle(cycle); }
@@ -558,6 +648,7 @@ public:
             this->u[k].firings = 0;
             this->u[k].lane = 0;
         }
+        std::fill(this->hl.begin(), this->hl.end(), 0);
         for (int c = 0; c < NB_CLASSES; c++)
         {
             this->classes[c] = 0;
@@ -596,7 +687,18 @@ public:
         const std::vector<bool> &seeds, const std::vector<bool> &holds,
         const std::vector<bool> &outer_room)
     {
+        this->no_halos.assign(this->halos.size(), true);
+        return this->step(cycle, inputs, seeds, holds, this->no_halos, outer_room);
+    }
+
+    // halo_inputs[h], halo h's outer source has a beat (any value for a link source); the
+    // unit's other outer inputs are in inputs[k], without it
+    const Step &step(int64_t cycle, const std::vector<bool> &inputs,
+        const std::vector<bool> &seeds, const std::vector<bool> &holds,
+        const std::vector<bool> &halo_inputs, const std::vector<bool> &outer_room)
+    {
         size_t n = this->cfg.size();
+        this->halo_in = &halo_inputs;
         Step &s = this->stepped;
         bool busy = false, waits = false;
         // NB (D189): a forked input's units fire together; one that would fire waits while
@@ -678,7 +780,19 @@ public:
             }
         }
 
-        // The buffers: a load is the producer's push, a take the consumer's firing
+        // The halos: a load is a fill or the unit's firing; it pops the source while the
+        // source has beats left (NB (D211): load i < N), else loads zeros
+        for (size_t h = 0; h < this->halos.size(); h++)
+        {
+            HaloStep &hs = s.halos[h];
+            hs.load = hs.fill || s.units[this->halos[h].to].fire;
+            hs.pop = hs.load && this->left(h);
+            hs.zero = hs.load && !hs.pop;
+            this->hl[h] += hs.load;
+        }
+
+        // The buffers: a load is the producer's push, a take the consumer's firing (a halo's
+        // pop when the link feeds a halo)
         for (size_t i = 0; i < this->links.size(); i++)
         {
             const Link &e = this->links[i];
@@ -690,7 +804,8 @@ public:
             }
             // NB (D197): a held link is taken on its bank's row's first firing only
             ls.load = s.units[e.from].push;
-            ls.take = e.hold ? s.units[e.to].take : s.units[e.to].fire;
+            ls.take = e.hold ? s.units[e.to].take : this->halo_edge[i] >= 0 ?
+                s.halos[this->halo_edge[i]].pop : s.units[e.to].fire;
             advance(state, ls, e.depth);
         }
         // A fork link's: a load the fork's beat taken (its units fire), a take its consumer's
@@ -795,11 +910,14 @@ private:
         std::fill(s.units.begin(), s.units.end(), UnitStep());
         std::fill(s.links.begin(), s.links.end(), LinkStep());
         std::fill(s.fork_links.begin(), s.fork_links.end(), LinkStep());
+        std::fill(s.halos.begin(), s.halos.end(), HaloStep());
         s.cls = FLUSH;
         s.end = false;
         std::vector<bool> &avail = this->avail, &wants = this->wants,
             &would_fire = this->would_fire, &gives = this->gives, &head = this->head,
             &offer = this->offer;
+        std::fill(this->fills.begin(), this->fills.end(), false);
+        bool fill_busy = false, fill_waits = false;
 
         for (size_t k : this->order)
         {
@@ -811,22 +929,38 @@ private:
             uint32_t d = us.firings % this->job_beats[k];
             bool first = d < this->rows[k];
             bool taking = us.firings % this->rows[k] == 0;
-            bool linked = true;
+            // NB (D211): a halo's source is needed only while it has beats left
+            int h = this->halo_of[k];
+            bool filling = h >= 0 && this->hl[h] < (uint32_t)this->halos[h].held;
+            bool left = h >= 0 && this->left(h);
+            bool linked = true, edge_beat = false;
             for (int i : this->ins[k])
             {
                 const Link &e = this->links[i];
-                linked = linked && (e.depth == 0 ? offer[e.from]
-                    : this->l[i].occupancy > 0 || (e.hold && !taking));
+                bool beat = e.depth == 0 ? offer[e.from]
+                    : this->l[i].occupancy > 0 || (e.hold && !taking);
+                edge_beat = beat;
+                linked = linked && (beat || (this->halo_edge[i] >= 0 && !left));
             }
             for (int i : this->fork_ins[k])
             {
                 linked = linked && this->fl[i].occupancy > 0;
             }
+            bool outer_src = h >= 0 && this->halos[h].input >= 0;
             this->outer_ok[k] = inputs[k] && (!c.seeded || !first || seeds[k]) &&
-                (!c.held || !taking || holds[k]);
+                (!c.held || !taking || holds[k]) &&
+                (!outer_src || !left || (*this->halo_in)[h]);
             avail[k] = this->outer_ok[k] && linked;
             bool ii_ok = !us.has_fired || cycle >= us.last_fire + c.ii;
-            wants[k] = us.firings < this->firings_per_run[k] && ii_ok && !this->blocked[k];
+            wants[k] = us.firings < this->firings_per_run[k] && ii_ok && !this->blocked[k] &&
+                !filling;
+            if (filling)    // a fill load: the source's beat (none in the flush), no room
+            {
+                bool there = outer_src ? (bool)(*this->halo_in)[h] : edge_beat;
+                this->fills[h] = there || !left;
+                fill_busy = fill_busy || this->fills[h];
+                fill_waits = fill_waits || (outer_src && !this->fills[h]);
+            }
             would_fire[k] = wants[k] && avail[k] && (c.span == 1 || us.lane == c.span - 1);
             // NB (D191): a bank gives on its job's last ROWS firings
             gives[k] = would_fire[k] && d >= this->job_beats[k] - this->rows[k];
@@ -834,7 +968,12 @@ private:
             offer[k] = c.latency > 0 ? head[k] : gives[k];
         }
 
-        *busy = *waits = false;
+        *busy = fill_busy;
+        *waits = fill_waits;
+        for (size_t h = 0; h < this->halos.size(); h++)
+        {
+            s.halos[h].fill = this->fills[h];
+        }
         for (size_t r = n; r-- > 0;)
         {
             size_t k = this->order[r];
@@ -845,7 +984,10 @@ private:
             for (int i : this->outs[k])
             {
                 const Link &e = this->links[i];
-                bool take = e.hold ? s.units[e.to].take : s.units[e.to].fire;
+                // a halo's link is taken by its pop: a fill or a firing, the source not spent
+                int h = this->halo_edge[i];
+                bool take = e.hold ? s.units[e.to].take : h >= 0 ?
+                    (this->fills[h] || s.units[e.to].fire) && this->left(h) : s.units[e.to].fire;
                 room = room && (e.depth == 0 ? take : this->l[i].occupancy < e.depth || take);
             }
             st.frozen = c.latency > 0 ? head[k] && !room : gives[k] && !room;
@@ -868,9 +1010,23 @@ private:
         }
     }
 
-    // Every unit has fired its n, nothing in flight, every buffer empty
+    // Whether halo h's source has beats left: its loads below its unit's N
+    bool left(size_t h) const
+    {
+        return this->hl[h] < this->firings_per_run[this->halos[h].to];
+    }
+
+    // Every unit has fired its n, nothing in flight, every buffer empty, every halo's N + H
+    // loads made
     bool finished() const
     {
+        for (size_t h = 0; h < this->halos.size(); h++)
+        {
+            if (this->hl[h] != this->firings_per_run[this->halos[h].to] + this->halos[h].held)
+            {
+                return false;
+            }
+        }
         for (size_t k = 0; k < this->u.size(); k++)
         {
             if (this->u[k].firings != this->firings_per_run[k])
@@ -908,6 +1064,12 @@ private:
     std::vector<ForkLink> fork_links;
     std::vector<std::vector<int>> fork_ins;     // per unit, the fork links into it
     std::vector<bool> holding;                  // per unit, a held link into it
+    std::vector<Halo> halos;
+    std::vector<int> halo_of;                   // per unit, its halo (-1: none)
+    std::vector<int> halo_edge;                 // per link, the halo it feeds (-1: none)
+    std::vector<uint32_t> hl;                   // per halo, its loads this run
+    std::vector<bool> fills;                    // decide()'s: per halo, a fill load
+    const std::vector<bool> *halo_in = nullptr; // step()'s: per halo, its outer source's valid
     std::vector<UnitState> u;
     std::vector<LinkState> l;
     std::vector<LinkState> fl;                  // per fork link
@@ -916,6 +1078,7 @@ private:
     std::vector<bool> avail, wants, would_fire, gives, head, offer, outer_ok, blocked;
     std::vector<bool> no_seeds;     // the three-argument step's seeds, all there
     std::vector<bool> no_holds;     // the four-argument step's held inputs, all there
+    std::vector<bool> no_halos;     // the five-argument step's halo sources, all there
 };
 
 
@@ -951,7 +1114,10 @@ inline void snax_broadcast(const uint64_t *beat, int lanes, SnaxType t, uint64_t
 // takes its buffer's beat into the link's hold register on the rule's take
 // and, every firing of the row, the register's lane 0 on each of its lanes
 // (snax_broadcast): the RTL's <unit>_<port>_hold and its _bcast. wire() takes
-// the edges and the order from the configured rule.
+// the edges and the order from the configured rule. A halo's HaloLink takes
+// its source's beat (the outer beat its first tap stands for, or its link's:
+// a wire's producer output, a buffer's slot), zeros on the rule's zero, loads
+// on its load, and gives its unit's taps, tap t on the unit's input taps[t].
 class SnaxGroupDatapaths
 {
 public:
@@ -965,6 +1131,7 @@ public:
     std::vector<std::unique_ptr<SnaxDatapath>> units;
     std::vector<std::unique_ptr<SnaxDatapath>> buffers;         // per link; null for a wire
     std::vector<std::unique_ptr<SnaxDatapath>> fork_buffers;    // per fork link
+    std::vector<std::unique_ptr<SnaxDatapath>> halo_links;      // per halo, a HaloLink
     std::vector<Held> held;     // per held link, set before wire(); absent ones: none held
 
     // The rule's links, its topological order and the unit owning the first outer output;
@@ -1006,6 +1173,25 @@ public:
                 this->wide[i].assign(snax_words(this->held[i].lanes, this->held[i].type), 0);
             }
         }
+        // A halo's taps: per unit and input its (halo, tap), or (-1, 0)
+        this->halos = rule.halo_links();
+        this->tap_of.assign(this->units.size(), {});
+        for (size_t k = 0; k < this->units.size(); k++)
+        {
+            this->tap_of[k].assign(this->units[k]->in_words.size(), {-1, 0});
+        }
+        for (size_t h = 0; h < this->halos.size(); h++)
+        {
+            const SnaxGroupRule::Halo &x = this->halos[h];
+            for (size_t t = 0; t < x.taps.size(); t++)
+            {
+                this->tap_of[x.to][x.taps[t]] = {(int)h, (int)t};
+            }
+            this->zeros.resize(std::max(this->zeros.size(),
+                (size_t)this->halo_links[h]->in_words[0]), 0);
+        }
+        this->hen.assign(this->halo_links.size(), SnaxEnables());
+        this->halo_in.assign(1, nullptr);
         this->en.assign(this->units.size(), SnaxEnables());
         this->ben.assign(this->buffers.size(), SnaxEnables());
         this->fen.assign(this->fork_buffers.size(), SnaxEnables());
@@ -1046,10 +1232,38 @@ public:
         for (size_t k : this->order)
         {
             std::vector<const uint64_t *> &in = this->in[k];
+            // NB (D211): a halo's source (its first tap's outer beat or link), zeros in its
+            // flush, through its HaloLink before the unit reads its taps
+            for (size_t h = 0; h < this->halos.size(); h++)
+            {
+                if (this->halos[h].to != (int)k)
+                {
+                    continue;
+                }
+                int j0 = this->halos[h].taps[0], i = this->feeds[k][j0];
+                size_t o = 0;
+                for (int j = 0; j < j0; j++)
+                {
+                    o += this->feeds[k][j] == -1 && this->tap_of[k][j].first < 0;
+                }
+                const uint64_t *src = i >= 0 ? (this->buffers[i] ? this->buffers[i]->out().data()
+                    : this->units[this->links[i].from]->out().data()) : outer[k][o];
+                this->halo_in[0] = step.halos[h].zero ? this->zeros.data() : src;
+                this->hen[h].load = step.halos[h].load;
+                this->halo_links[h]->eval(this->halo_in, this->hen[h]);
+            }
             size_t o = 0;
             for (size_t j = 0; j < in.size(); j++)
             {
                 int i = this->feeds[k][j];
+                int h = this->tap_of[k][j].first, t = this->tap_of[k][j].second;
+                if (h >= 0)
+                {
+                    const SnaxDatapath &x = *this->halo_links[h];
+                    o += t == 0 && i == -1;     // an outer source's beat, the halo's input
+                    in[j] = x.out().data() + t * (x.out_words / x.out_beats);
+                    continue;
+                }
                 if (i >= 0 && this->links[i].hold)
                 {
                     // NB (D197): popped into the hold register on the row's first firing
@@ -1102,6 +1316,10 @@ public:
         {
             this->fork_buffers[i]->commit(fen[i]);
         }
+        for (size_t h = 0; h < this->halo_links.size(); h++)
+        {
+            this->halo_links[h]->commit(this->hen[h]);
+        }
         return this->units[this->output]->out();
     }
 
@@ -1112,6 +1330,11 @@ private:
     std::vector<SnaxGroupRule::Link> links;
     std::vector<SnaxGroupRule::ForkLink> fork_links;
     std::vector<int> fork_heads;    // per fork link, its fork's first unit
+    std::vector<SnaxGroupRule::Halo> halos;
+    std::vector<std::vector<std::pair<int, int>>> tap_of;  // per unit and input: (halo, tap)
+    std::vector<SnaxEnables> hen;   // per halo
+    std::vector<const uint64_t *> halo_in;
+    std::vector<uint64_t> zeros;    // a flush load's input
     std::vector<size_t> order;
     size_t output = 0;
     std::vector<std::vector<int>> feeds;

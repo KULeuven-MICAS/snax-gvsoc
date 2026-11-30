@@ -81,7 +81,7 @@ It runs the six g++ testbenches, builds `sw/` and the programs, runs the cluster
 
     python3 -m unittest discover -s tests/snax -p 'test_*.py'
 
-It ends with `OK`; 12 tests import GVSoC and are skipped until `make build` has run.
+It ends with `OK`; 15 tests import GVSoC and are skipped until `make build` has run.
 
     tests/snax/unit/run.sh
 
