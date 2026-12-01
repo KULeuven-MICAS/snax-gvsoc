@@ -1112,6 +1112,184 @@ inline void snax_broadcast(const uint64_t *beat, int lanes, SnaxType t, uint64_t
 }
 
 
+// The elements of a beat map: with a copied unit's levels' counts and the port's
+// strides (outermost first) and its lane stride, lane l of the copy (c_0, ..., c_n) is element
+// l * lane + sum c_i * strides[i] of the port's beat, for each copy (the last level fastest)
+// and lane in turn
+inline std::vector<int> snax_beat_positions(const std::vector<int> &copies,
+    const std::vector<int> &strides, int lane, int lanes)
+{
+    std::vector<int> pos = {0};
+    for (size_t i = 0; i < copies.size(); i++)
+    {
+        std::vector<int> next;
+        for (int p : pos)
+        {
+            for (int c = 0; c < copies[i]; c++)
+            {
+                next.push_back(p + c * strides[i]);
+            }
+        }
+        pos.swap(next);
+    }
+    std::vector<int> out;
+    for (int p : pos)
+    {
+        for (int l = 0; l < lanes; l++)
+        {
+            out.push_back(p + l * lane);
+        }
+    }
+    return out;
+}
+
+// The 64-bit words of n elements of t: whole words, or one holding a slice
+inline int snax_beat_words(int n, SnaxType t)
+{
+    return std::max(1, (n * t.width + 63) / 64);
+}
+
+// A port of a copied unit: its element type, one copy's lanes at the datapath, and per copy
+// and lane (copy-major) the element of the beat it takes or gives
+struct SnaxCopyPort
+{
+    SnaxType type = {64, true};
+    int lanes = 1;
+    std::vector<int> pos;
+
+    int elements() const
+    {
+        return this->pos.empty() ? 0 : *std::max_element(this->pos.begin(), this->pos.end()) + 1;
+    }
+};
+
+// SnaxCopies: a copied unit, one datapath per copy, each evaluated and clocked with the
+// same enables, so the copies fire in lockstep under the group's one rule. Its ports carry the
+// beat as the group sees it: input j's copy c lane l is element ins[j].pos[c * lanes + l] of
+// the input's beat (its beat map's, so a shared level's copies take the same elements and a
+// broadcast's lanes one), and the output's copy c lane l goes to element out.pos[c * lanes + l].
+// A linked port's map is copy-major (copy c's lanes from element c * lanes), so a link, a
+// LinkBuffer per copy (a SnaxCopies of them), joins copy c of one unit to copy c of the next.
+class SnaxCopies : public SnaxDatapath
+{
+public:
+    SnaxCopies(std::vector<std::unique_ptr<SnaxDatapath>> copies, std::vector<SnaxCopyPort> ins,
+        SnaxCopyPort out) : copies(std::move(copies)), ins(std::move(ins)), out_port(std::move(out))
+    {
+        for (const SnaxCopyPort &p : this->ins)
+        {
+            this->in_words.push_back(snax_beat_words(p.elements(), p.type));
+        }
+        this->out_words = snax_beat_words(this->out_port.elements(), this->out_port.type);
+        this->out_.assign(this->out_words, 0);
+        this->latency = this->copies[0]->latency;
+        this->span = this->copies[0]->span;
+        this->scratch.resize(this->copies.size());
+        this->ptrs.resize(this->copies.size());
+        for (size_t c = 0; c < this->copies.size(); c++)
+        {
+            for (size_t j = 0; j < this->ins.size(); j++)
+            {
+                this->scratch[c].emplace_back(this->copies[c]->in_words[j], 0);
+            }
+            for (std::vector<uint64_t> &w : this->scratch[c])
+            {
+                this->ptrs[c].push_back(w.data());
+            }
+        }
+    }
+
+    // NB (D217): each copy's lanes cut from the beat by its map, the copies' outputs put back
+    void eval(const std::vector<const uint64_t *> &in, const SnaxEnables &en) override
+    {
+        for (size_t c = 0; c < this->copies.size(); c++)
+        {
+            for (size_t j = 0; j < this->ins.size(); j++)
+            {
+                const SnaxCopyPort &p = this->ins[j];
+                std::vector<uint64_t> &w = this->scratch[c][j];
+                std::fill(w.begin(), w.end(), 0);
+                for (int l = 0; l < p.lanes; l++)
+                {
+                    snax_lane_set(w.data(), p.type.width, l,
+                        snax_lane_get(in[j], p.type.width, p.pos[c * p.lanes + l]));
+                }
+            }
+            this->copies[c]->eval(this->ptrs[c], en);
+        }
+        const SnaxCopyPort &o = this->out_port;
+        std::fill(this->out_.begin(), this->out_.end(), 0);
+        for (size_t c = 0; c < this->copies.size(); c++)
+        {
+            for (int l = 0; l < o.lanes; l++)
+            {
+                snax_lane_set(this->out_.data(), o.type.width, o.pos[c * o.lanes + l],
+                    snax_lane_get(this->copies[c]->out().data(), o.type.width, l));
+            }
+        }
+    }
+
+    void commit(const SnaxEnables &en) override
+    {
+        for (std::unique_ptr<SnaxDatapath> &d : this->copies)
+        {
+            d->commit(en);
+        }
+    }
+
+    bool set_scalar(const std::string &slot, uint64_t bits) override
+    {
+        bool ok = true;
+        for (std::unique_ptr<SnaxDatapath> &d : this->copies)
+        {
+            ok = d->set_scalar(slot, bits) && ok;
+        }
+        return ok;
+    }
+
+    size_t nb_copies() const { return this->copies.size(); }
+    const SnaxDatapath &copy(size_t c) const { return *this->copies[c]; }
+
+private:
+    std::vector<std::unique_ptr<SnaxDatapath>> copies;
+    std::vector<SnaxCopyPort> ins;
+    SnaxCopyPort out_port;
+    std::vector<std::vector<std::vector<uint64_t>>> scratch;    // per copy and input
+    std::vector<std::vector<const uint64_t *>> ptrs;
+};
+
+// A copied port's map: by its beat map (strides outermost first, then the lane stride), or
+// copy-major on a link (empty strides; copy c's lanes from element c * stored, all one
+// element with a lane stride of 0, a held link's one-lane beat)
+inline SnaxCopyPort snax_copy_port(const std::vector<int> &copies, SnaxType type, int lanes,
+    const std::vector<int> &beat, int stored = -1, bool one = false)
+{
+    SnaxCopyPort p;
+    p.type = type;
+    p.lanes = lanes;
+    if (!beat.empty())
+    {
+        p.pos = snax_beat_positions(copies, std::vector<int>(beat.begin(), beat.end() - 1),
+            beat.back(), lanes);
+        return p;
+    }
+    int n = 1;
+    for (int c : copies)
+    {
+        n *= c;
+    }
+    stored = stored < 0 ? lanes : stored;
+    for (int c = 0; c < n; c++)
+    {
+        for (int l = 0; l < lanes; l++)
+        {
+            p.pos.push_back(c * stored + (one ? 0 : l));
+        }
+    }
+    return p;
+}
+
+
 // SnaxGroupDatapaths: a group's datapaths (snax_datapath.hpp) wired as the
 // component wires them, one per unit, one LinkBuffer per link of depth >= 1
 // and one per fork link, so the component (snax_group.cpp) and the tests run
@@ -1143,6 +1321,8 @@ public:
     {
         int lanes = 0;
         SnaxType type = {64, true};
+        bool copied = false;    // into a copied unit: the register as it is, each copy's
+                                // lane given to its lanes by the unit's map (SnaxCopies)
     };
 
     std::vector<std::unique_ptr<SnaxDatapath>> units;
@@ -1288,10 +1468,14 @@ public:
                     {
                         const std::vector<uint64_t> &beat = this->buffers[i]->out();
                         std::copy(beat.begin(), beat.end(), this->hold_regs[i].begin());
-                        snax_broadcast(this->hold_regs[i].data(), this->held[i].lanes,
-                            this->held[i].type, this->wide[i].data());
+                        if (!this->held[i].copied)
+                        {
+                            snax_broadcast(this->hold_regs[i].data(), this->held[i].lanes,
+                                this->held[i].type, this->wide[i].data());
+                        }
                     }
-                    in[j] = this->wide[i].data();
+                    in[j] = this->held[i].copied ? this->hold_regs[i].data()
+                        : this->wide[i].data();
                 }
                 else if (i >= 0)
                 {

@@ -72,6 +72,7 @@ A group of several chains on a forked input (D189) has an output per chain, each
 - **Carried seed** (D192): taken every job; its `value` is the beat as read, the datapath given 0 in its place while the job is below CARRY.
 - **Held link** (D197): a link into a bank's held input is popped into its hold register on a row's first firing only, its one lane given to all the unit's lanes; a link writes no line.
 - **Fork link** (D196): a forked input's beat is taken when its units fire and the fork's buffer has room, so a `fire` line's `b` for it is the beat that buffer also takes; the buffer writes no line.
+- **Copies** (D217): a copied unit's datapaths fire together under the group's one rule, so its `fire` and `push` lines, `count`, `rate`, `firings` and classes are one copy's, the same as without copies; a `fire` line's `value` is each outer input's whole beat (every copy's lanes, in the beat map's order: a sliced input's slices one a channel), a `push` line's the whole output beat (a packed one's before packing).
 - **Halo** (D211): the stream of a unit's taps moves on the halo's loads, not on its firings: its first H beats in fill loads with no `fire` line, then one a firing, and none in the H flushing firings at the run's end. So a `fire` line's `b` for the halo's input is the beat that firing's load took (-1 in the flush) and its `value` that beat as read; the unit fires `count` times while the stream gives `count` beats over `count` + H busy cycles. The halo writes no line.
 
 | Trace | Kind | Cycle | Fields |
@@ -192,10 +193,12 @@ The SNAX components count from boot and never reset. A snapshot writes every cou
 | crossbar | bank, in index order | `mark`, `bank` (its index), `reads`, `writes`, `conflicts` |
 | crossbar | its copies, one line | `mark`, `copy_reads`, `copy_writes` |
 | group | group | `mark`, `busy`, `stall_in`, `stall_out`, `flush` (its `run` lines' classes added up over its runs) |
-| group | unit, in `accelerator.json`'s order | `mark`, `unit` (its name in `accelerator.json`), `firings` (once per span, as the rule's `fire`), `pushes` (results given to its link or its outer output) |
+| group | unit, in `accelerator.json`'s order | `mark`, `unit` (its name in `accelerator.json`), `firings` (once per span, as the rule's `fire`), `pushes` (results given to its link or its outer output), `copies` (its datapaths, the product of its copy levels; 1 without) |
 | streamer | mover, in mover order | `mark`, `mover` (`reader<i>`, `writer<j>`), `busy`, `stall_xbar`, `stall_fifo`, `idle` (its `mover` lines' classes added up over its runs) |
 
 A linked group writes every unit's line (`dot_v4`: `mac` and `sum`); a group of one unit, that unit's.
+
+**Copies** (D217). A copied unit's `firings` and `pushes` count it once: its copies fire and push together. Every copy is active on each of them, so its datapaths' activity is `firings` × `copies` firings and `pushes` × `copies` pushes, and the same for what its pushes load: its links' buffers (one per copy) and its outer output's packers (one per channel); a sliced input's slicers (one per channel) pop on its firings. snax-forge's energy run takes the counts as they are and prices them per copy: a copied unit's, link's or slicer's energy per fire is its copies' (its estimate's `copies`, `estimate/cost.py`).
 
 **Order.** Within a component the lines come in the table's order: the crossbar's inputs, its banks then its copies, a group's own line then its units'. At the end the crossbar writes its snapshot after its `input`, `bank` and `copies` lines; a group or streamer writes no other line then.
 

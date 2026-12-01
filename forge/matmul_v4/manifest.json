@@ -1,0 +1,20 @@
+{
+ "design": "matmul_v4",
+ "design_point": "out/design/matmul_v4/design_point.json",
+ "symbols": {"K": 16, "M": 16, "N": 16},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_matmul_v4_streamer_matmul.hjson", "accelerator.json", "include/streamer_matmul_csr_addr_map.h", "include/matmul_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0/group_matmul",
+ "csrs": {
+  "streamers": [{"name": "matmul", "first": 960, "last": 990, "trace": "snax_acc0/streamer_matmul"}],
+  "accelerator": {
+   "MATMUL_RW_START": 991,
+   "MATMUL_RW_JOBS": 992,
+   "MATMUL_RW_SUM_JOB_BEATS": 993,
+   "MATMUL_RO_STATUS": 994,
+   "MATMUL_RO_BUSY_COUNTER": 995
+  }
+ },
+ "tasks": [{"name": "c_mult_matmul", "beats": 8, "csrs": {"JOBS": 4, "SUM_JOB_BEATS": 2}}]
+}

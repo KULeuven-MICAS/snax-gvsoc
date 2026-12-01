@@ -1,0 +1,41 @@
+# matmul_v3's shape: a bank Mac (2 rows, 4 lanes, int8 to int32) at 4 copies, JOBS 2 of T 8, a broadcast, held a row and sliced 8 on one channel per copy
+# one word a channel serves both jobs' 8 takes; the slicers pop together
+
+unit mac Mac latency 1 ii 1 span 1 t 8 inputs 2 rows 2 hold 0
+jobs 2
+din 0 8
+copies 4
+lanes mac 4 in int8 int8 out int32 at int32
+beat mac in 0 1 lane 0
+beat mac in 1 0 lane 1
+beat mac out 4 lane 1
+feed mac 0 -82 46 21 -24 -52 -4 116 27 -95 -123 8 107 -89 -83 -52 -115 -20 -26 81 117 42 6 55 -74 -9 51 -43 79 -64 -37 -35 -54
+feed mac 1 -103 -122 -30 57 121 5 8 61 86 54 -11 42 104 -95 87 14 -38 -32 63 -1 -12 -93 48 -53 -85 -102 -20 -4 74 17 -126 -81 5 -61 -119 113 79 -95 -46 -18 -88 40 -125 -53 -100 53 55 -122 -116 -16 -59 -57 60 -93 69 79 5 65 38 -77 67 43 88 91
+result mac 15149 19314 -1173 -6407 6647 6574 -7425 2909 11929 8750 -362 6269 10503 12692 9464 119 -20776 11852 1474 6514 484 10638 4574 15992 10661 -12543 17196 6693 -9890 -14591 21783 2558 -3072 -1116 -4771 955 -6759 -1395 -2071 -3314 378 -4328 -15307 11384 -2337 -14871 -11386 16798 -10608 2211 -3023 -11299 -2073 -3546 1789 398 -4026 -2286 -6748 -14750 17765 -24706 -8753 8249
+start 0 taken
+expect run index=0 firings=16 busy=16 stall_in=1 stall_out=0 flush=1
+# E - s = 18
+
+# a b ready | mac fire give | took0 | busy
+cycles
+1 1 1 | 0 0 | 0 | 0    # 0: idle
+1 1 1 | 0 0 | 1 | 1    # 1: input 0 takes a word
+1 1 1 | 1 0 | 0 | 1    # 2: mac fires 0
+1 1 1 | 1 0 | 0 | 1    # 3: mac fires 1
+1 1 1 | 1 0 | 0 | 1    # 4: mac fires 2
+1 1 1 | 1 0 | 0 | 1    # 5: mac fires 3
+1 1 1 | 1 0 | 0 | 1    # 6: mac fires 4
+1 1 1 | 1 0 | 0 | 1    # 7: mac fires 5
+1 1 1 | 1 0 | 0 | 1    # 8: mac fires 6 (gives)
+1 1 1 | 1 1 | 0 | 1    # 9: mac pushes; mac fires 7 (gives)
+1 1 1 | 1 1 | 0 | 1    # 10: mac pushes; mac fires 8
+1 1 1 | 1 0 | 0 | 1    # 11: mac fires 9
+1 1 1 | 1 0 | 0 | 1    # 12: mac fires 10
+1 1 1 | 1 0 | 0 | 1    # 13: mac fires 11
+1 1 1 | 1 0 | 0 | 1    # 14: mac fires 12
+1 1 1 | 1 0 | 0 | 1    # 15: mac fires 13
+1 1 1 | 1 0 | 1 | 1    # 16: input 0 takes a word; mac fires 14 (gives)
+0 1 1 | 1 1 | 0 | 1    # 17: mac pushes; mac fires 15 (gives)
+0 1 1 | 0 1 | 0 | 1    # 18: mac pushes
+0 1 1 | 0 0 | 0 | 0    # 19: idle
+0 1 1 | 0 0 | 0 | 0    # 20: idle

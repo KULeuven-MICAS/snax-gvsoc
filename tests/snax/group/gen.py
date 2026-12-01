@@ -75,7 +75,7 @@ def packed_words(sent_at, pushes_at, d_out):
 
 def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=lambda c: 1,
           formula_total=None, comment=(), data=None, d_out=1, d_in=(), links=None, forks=(),
-          fork_links=(), halos=()):
+          fork_links=(), halos=(), header=()):
     # A chain: link k joins unit k to unit k + 1's only input; or ``links`` as (from, to,
     # depth) with ``forks`` for a group of several chains, each link into its consumer's next
     # input in line order (a join's, as tb.cpp numbers them)
@@ -147,6 +147,7 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
     if d_out > 1:
         lines.append(f"dout {d_out}")
     lines += [f"din {i} {d}" for i, d in sliced]
+    lines += list(header)
     result = "ignored" if (0 in (jobs if several else [jobs]) or 0 in ts) else "taken"
     lines.append(f"start 0 {result}")
     if end is not None:
@@ -537,6 +538,157 @@ def halo_cases():
           comment=["the blur holds (stall_out): no load, so gray holds its result on the wire"])
 
 
+def cycle_lines(name):
+    """A case file's cycle lines, comments dropped."""
+    text = (HERE / "cases" / f"{name}.txt").read_text().split("\ncycles\n", 1)[1]
+    return [x.split("#", 1)[0].rstrip() for x in text.splitlines()]
+
+
+def positions(copies, strides, lane, lanes):
+    """Each (copy, lane)'s element of a beat, copies outermost level first, the lane
+    fastest: l * lane + sum c_i * strides[i]."""
+    pos = [0]
+    for count, st in zip(copies, strides):
+        pos = [p + c * st for p in pos for c in range(count)]
+    return [p + k * lane for p in pos for k in range(lanes)]
+
+
+def beat_of(per_copy, copies, strides, lane, lanes):
+    """The beat a map makes of each copy's lanes (per_copy[c][l], copy-major): element
+    pos(c, l) holds it; a shared or broadcast element is the same for its copies or lanes."""
+    pos = positions(copies, strides, lane, lanes)
+    beat = [None] * (max(pos) + 1)
+    for i, p in enumerate(pos):
+        x = int(per_copy[i // lanes][i % lanes])
+        assert beat[p] in (None, x), "a shared element differs between its copies"
+        beat[p] = x
+    return beat
+
+
+def copy_lines(copies, types, beats, feeds, results):
+    """The copy header lines (README.md): copies, each unit's lanes and types, each outer port's
+    beat map, each outer input's beats and each output's pushes, element by element."""
+    out = ["copies " + " ".join(map(str, copies))]
+    out += [f"lanes {u} {w} in {' '.join(ins)} out {o} at {at}" + (f" op {op}" if op else "")
+            for u, w, ins, o, at, op in types]
+    for (u, port, j), (strides, lane) in beats.items():
+        where = f"in {j}" if port == "in" else "out"
+        out.append(f"beat {u} {where} {' '.join(map(str, strides))} lane {lane}")
+    out += [f"feed {u} {j} " + " ".join(map(str, v)) for (u, j), v in feeds.items()]
+    out += [f"result {u} " + " ".join(map(str, v)) for u, v in results.items()]
+    return out
+
+
+def copy_cases():
+    """Copies change no control: each case's cycle lines are its uncopied group's (a
+    twin's file where there is one), and its data is per copy, routed by the beat maps. The
+    inner array (matmul_v4) at 2 x 2 copies of a dot of 4 lanes over a wire, A shared over n and
+    B over m; three levels of a SimdLanes add; the outer array (matmul_v3) as a bank Mac copied 4
+    times, a broadcast, held and sliced on one channel per copy; a buffer of depth 1 per copy."""
+    rng = np.random.default_rng(217)
+    i8 = lambda *shape: rng.integers(-128, 128, size=shape)  # noqa: E731
+    flat = lambda beats: [x for b in beats for x in b]  # noqa: E731
+
+    # matmul_v4's group: copies (m, n), lanes k; M = 2, N = 4, K = 8: JOBS 2 blocks, T 2
+    m_u, n_u, k_u, M, N, K = 2, 2, 4, 2, 4, 8
+    A, B = i8(M, K), i8(K, N)
+    C = A.astype(np.int64) @ B
+    cp = [m_u, n_u]
+    a, b = {"strides": [k_u, 0], "lane": 1}, {"strides": [0, 1], "lane": n_u}
+    fa, fb, res = [], [], []
+    for blk in range(M // m_u * N // n_u):
+        i0, j0 = blk // (N // n_u) * m_u, blk % (N // n_u) * n_u
+        for kt in range(K // k_u):
+            ks = range(kt * k_u, (kt + 1) * k_u)
+            per = [(i0 + m, j0 + n) for m in range(m_u) for n in range(n_u)]
+            fa.append(beat_of([[A[i, k] for k in ks] for i, _ in per], cp, a["strides"], 1, k_u))
+            fb.append(beat_of([[B[k, j] for k in ks] for _, j in per], cp, b["strides"], n_u,
+                              k_u))
+        res.append(beat_of([[C[i, j]] for i, j in per], cp, [n_u, 1], 0, 1))
+    write("copy_dot3_2x2", "matmul_v4's group at M = 2, N = 4, K = 8: mul (SimdLanes, int8 to "
+          "int32) -> a wire -> sum (TreeAccumulate, T 2) at 2 x 2 copies (m, n) of 4 lanes (k), "
+          "JOBS 2 blocks", VARIANTS[3][0], [0], 2, [1, 2],
+          comment=["A shared over n (beat {[4, 0], 1}), B over m ({[0, 1], 2}: the copies "
+                   "inside each row of B), C's block one lane a copy ({[2, 1], 0}); the control "
+                   "is dot3_n8_j2's"],
+          header=copy_lines(cp, [("mul", k_u, ["int8", "int8"], "int32", "int32", "mul"),
+                                ("sum", k_u, ["int32"], "int32", "int32", "add")],
+                           {("mul", "in", 0): (a["strides"], 1),
+                            ("mul", "in", 1): (b["strides"], n_u),
+                            ("sum", "out", 0): ([n_u, 1], 0)},
+                           {("mul", 0): flat(fa), ("mul", 1): flat(fb)}, {"sum": flat(res)}))
+    assert cycle_lines("copy_dot3_2x2") == cycle_lines("dot3_n8_j2")
+
+    # three levels of a SimdLanes add, 2 lanes of int16: a distributed with the copies fastest
+    # ({[4, 2, 1], 8}), b shared over the middle level ({[2, 0, 1], 4}), out copy-major
+    cp, w, jobs = [2, 2, 2], 2, 3
+    a_map, b_map, o_map = ([4, 2, 1], 8), ([2, 0, 1], 4), ([8, 4, 2], 1)
+    xa = rng.integers(-2 ** 14, 2 ** 14, size=(jobs, 8, w))
+    xb = rng.integers(-2 ** 14, 2 ** 14, size=(jobs, 2, 2, w))  # per (c0, c2)
+    fa, fb, res = [], [], []
+    for f in range(jobs):
+        copies = [(c0, c1, c2) for c0 in range(2) for c1 in range(2) for c2 in range(2)]
+        pa = [xa[f, c0 * 4 + c1 * 2 + c2] for c0, c1, c2 in copies]
+        pb = [xb[f, c0, c2] for c0, _, c2 in copies]
+        fa.append(beat_of(pa, cp, *a_map, w))
+        fb.append(beat_of(pb, cp, *b_map, w))
+        res.append(beat_of([x + y for x, y in zip(pa, pb)], cp, *o_map, w))
+    write("copy_add_2x2x2", "a SimdLanes add (int16, 2 lanes) alone at 2 x 2 x 2 copies, JOBS 3",
+          [("add", "SimdLanes", 0, 1, 2)], [], jobs, [1], valid=lambda c: (1, 1),
+          comment=["a's lanes 8 elements apart, the copies fastest; b shared over the middle "
+                   "level; the output copy-major"],
+          header=copy_lines(cp, [("add", w, ["int16", "int16"], "int16", "int16", "add")],
+                           {("add", "in", 0): a_map, ("add", "in", 1): b_map,
+                            ("add", "out", 0): o_map},
+                           {("add", 0): flat(fa), ("add", 1): flat(fb)}, {"add": flat(res)}))
+
+    # matmul_v3's shape: a bank Mac (2 rows of 4 lanes, int8 to int32) copied over 4 rows of C;
+    # a = A[m, k] one element a copy ({[1], 0}), broadcast and held a row, sliced 8 on one
+    # channel per copy; b = B[k, row * 4 + l] shared ({[0], 1}); C's rows ({[4], 1})
+    m_u, w, rows, K, jobs = 4, 4, 2, 4, 2
+    A, B = i8(jobs, m_u, K), i8(jobs, K, rows * w)
+    fa, fb, res = [], [], []
+    for j in range(jobs):
+        for k in range(K):
+            fa.append(beat_of([[A[j, m, k]] * w for m in range(m_u)], [m_u], [1], 0, w))
+            for r in range(rows):
+                fb.append(beat_of([B[j, k, r * w:(r + 1) * w]] * m_u, [m_u], [0], 1, w))
+        Cj = A[j].astype(np.int64) @ B[j]
+        for r in range(rows):
+            res.append(beat_of([Cj[m, r * w:(r + 1) * w] for m in range(m_u)], [m_u], [w], 1,
+                               w))
+    write("copy_bank_x4_d8", "matmul_v3's shape: a bank Mac (2 rows, 4 lanes, int8 to int32) "
+          "at 4 copies, JOBS 2 of T 8, a broadcast, held a row and sliced 8 on one channel per "
+          "copy", [("mac", "Mac", 1, 1, 2, 0, {"rows": rows, "hold": (0,)})], [], jobs,
+          [rows * K], valid=lambda c: (1, 1), d_in=(8, 1),
+          comment=["one word a channel serves both jobs' 8 takes; the slicers pop together"],
+          header=copy_lines([m_u], [("mac", w, ["int8", "int8"], "int32", "int32", "")],
+                           {("mac", "in", 0): ([1], 0), ("mac", "in", 1): ([0], 1),
+                            ("mac", "out", 0): ([w], 1)},
+                           {("mac", 0): flat(fa), ("mac", 1): flat(fb)}, {"mac": flat(res)}))
+
+    # a buffer of depth 1 per copy: dot 2 (mul -> a buffer -> sum, T 2) at 2 copies, a two-row
+    # matvec: a a row each ({[4], 1}), b shared ({[0], 1}), one result a copy ({[1], 0})
+    w, T, jobs = 4, 2, 2
+    A, x = i8(jobs, 2, T * w), i8(jobs, T * w)
+    fa, fb, res = [], [], []
+    for j in range(jobs):
+        for t in range(T):
+            fa.append(beat_of([A[j, c, t * w:(t + 1) * w] for c in range(2)], [2], [w], 1, w))
+            fb.append(beat_of([x[j, t * w:(t + 1) * w]] * 2, [2], [0], 1, w))
+        res.append(beat_of([[A[j, c] @ x[j]] for c in range(2)], [2], [1], 0, 1))
+    write("copy_dot2_x2_d1", "dot 2 at N = 8 (T 2), JOBS 2, at 2 copies: mul -> a buffer of "
+          "depth 1 per copy -> sum", VARIANTS[2][0], [1], jobs, [1, T],
+          comment=["the buffers load and pop together, one occupancy column; the control is "
+                   "dot2_n8_j2's"],
+          header=copy_lines([2], [("mul", w, ["int8", "int8"], "int32", "int32", "mul"),
+                                 ("sum", w, ["int32"], "int32", "int32", "add")],
+                           {("mul", "in", 0): ([w], 1), ("mul", "in", 1): ([0], 1),
+                            ("sum", "out", 0): ([1], 0)},
+                           {("mul", 0): flat(fa), ("mul", 1): flat(fb)}, {"sum": flat(res)}))
+    assert cycle_lines("copy_dot2_x2_d1") == cycle_lines("dot2_n8_j2")
+
+
 def main():
     table = {}
     for v, (units, depth, fold) in VARIANTS.items():
@@ -577,6 +729,7 @@ def main():
     join_cases()
     bank_cases()
     halo_cases()
+    copy_cases()
     print("T, J | " + " | ".join(f"dot {v}" for v in VARIANTS))
     for t in (2, 4):
         for j in (1, 2):

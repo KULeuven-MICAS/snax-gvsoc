@@ -46,7 +46,10 @@
 // its links' in line order (a join's), then its seed. A halo line is a halo
 // (the case's load columns after the occupancies): an outer source's valid
 // goes to step() apart from its unit's inputs, a sliced source pops on the
-// halo's pop, and each cycle's load is compared.
+// halo's pop, and each cycle's load is compared. A copy case (copies, lanes, beat, feed and
+// result lines) runs each unit as a SnaxCopies, a datapath per copy routed by the beat maps,
+// its links a buffer per copy, each outer input its fed beats (a sliced one through a slicer
+// per channel), and compares each push with its result beat.
 //
 //   tb CASE...
 //
@@ -54,6 +57,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -109,7 +113,45 @@ struct Case
     int dout = 1;                       // the outer output's results per word (packer)
     std::vector<uint64_t> words;        // with dout: the words the packer sends
     std::vector<std::pair<int, int>> din;   // per sliced input: its index and its pops a word
+    // copies: the group's levels, per unit its lanes and types (lanes lines), each
+    // outer port's beat map (strides..., lane), each outer input's beats and each output's
+    // pushes, element by element
+    struct Types
+    {
+        bool set = false;
+        int lanes = 1;
+        std::vector<SnaxType> in;
+        SnaxType out = {64, true}, at = {64, true};
+        int op = SNAX_OP_ADD;
+    };
+    std::vector<int> copies;
+    std::vector<Types> types;
+    std::map<std::pair<int, int>, std::vector<int>> beat_in;    // (unit, outer input)
+    std::map<int, std::vector<int>> beat_out;
+    std::map<std::pair<int, int>, std::vector<int64_t>> feeds;
+    std::map<int, std::vector<int64_t>> results;
 };
+
+// A dtype's element type, NumPy's name; width 0 when it is none
+static SnaxType dtype_of(const std::string &name)
+{
+    bool is_signed = name.rfind("int", 0) == 0;
+    std::string bits = name.substr(is_signed ? 3 : name.rfind("uint", 0) == 0 ? 4 : name.size());
+    int width = bits.empty() ? 0 : atoi(bits.c_str());
+    return {width == 8 || width == 16 || width == 32 || width == 64 ? width : 0, is_signed};
+}
+
+static int unit_index(const Case &c, const std::string &name)
+{
+    for (size_t k = 0; k < c.units.size(); k++)
+    {
+        if (c.units[k].name == name)
+        {
+            return k;
+        }
+    }
+    return -1;
+}
 
 static std::vector<std::string> fields(const std::string &line, char sep)
 {
@@ -431,7 +473,7 @@ static bool parse(const std::string &path, Case &c)
             size_t last = rest.find_last_not_of(" \t\r");
             c.expects.push_back(first == std::string::npos ? "" : rest.substr(first, last - first + 1));
         }
-        else if (key == "lanes") { ok = (bool)(ss >> c.lanes) && c.lanes > 0; }
+        else if (key == "lanes" && c.copies.empty()) { ok = (bool)(ss >> c.lanes) && c.lanes > 0; }
         else if (key == "data")
         {
             std::string name;
@@ -458,6 +500,100 @@ static bool parse(const std::string &path, Case &c)
             {
                 c.words.push_back(std::stoull(w, nullptr, 0));
             }
+        }
+        else if (key == "copies")
+        {
+            // copies C...: the group's levels, outermost first
+            int x;
+            while (ss >> x)
+            {
+                c.copies.push_back(x);
+                ok = ok && x >= 1;
+            }
+            ok = ok && ss.eof() && !c.copies.empty();
+        }
+        else if (key == "lanes" && !c.copies.empty())
+        {
+            // lanes U W in T... out T at T [op OP]
+            std::string name, k1, t;
+            Case::Types x;
+            ok = (bool)(ss >> name >> x.lanes >> k1) && k1 == "in" && x.lanes >= 1;
+            while (ok && ss >> t && t != "out")
+            {
+                x.in.push_back(dtype_of(t));
+                ok = x.in.back().width > 0;
+            }
+            std::string to, k2, at;
+            ok = ok && t == "out" && ss >> to >> k2 >> at && k2 == "at";
+            x.out = dtype_of(to);
+            x.at = dtype_of(at);
+            ok = ok && x.out.width && x.at.width && !x.in.empty();
+            std::string k3, op;
+            if (ok && ss >> k3)
+            {
+                ok = k3 == "op" && ss >> op;
+                x.op = -1;
+                for (int i = 0; i < SNAX_NB_OPS; i++)
+                {
+                    x.op = op == snax_op_names[i] ? i : x.op;
+                }
+                ok = ok && x.op >= 0;
+            }
+            int k = unit_index(c, name);
+            ok = ok && k >= 0;
+            if (ok)
+            {
+                c.types.resize(c.units.size());
+                x.set = true;
+                c.types[k] = x;
+            }
+        }
+        else if (key == "beat")
+        {
+            // beat U in J S... lane L | beat U out S... lane L
+            std::string name, dir, w;
+            int j = -1;
+            ok = (bool)(ss >> name >> dir) && (dir == "in" || dir == "out");
+            if (ok && dir == "in")
+            {
+                ok = (bool)(ss >> j);
+            }
+            std::vector<int> v;
+            while (ok && ss >> w && w != "lane")
+            {
+                v.push_back(atoi(w.c_str()));
+            }
+            int lane = -1;
+            ok = ok && w == "lane" && ss >> lane && lane >= 0 && v.size() == c.copies.size();
+            v.push_back(lane);
+            int k = unit_index(c, name);
+            ok = ok && k >= 0 && (dir == "out" || (j >= 0 && j < c.units[k].inputs));
+            if (ok && dir == "in")
+            {
+                c.beat_in[{k, j}] = v;
+            }
+            else if (ok)
+            {
+                c.beat_out[k] = v;
+            }
+        }
+        else if (key == "feed")
+        {
+            // feed U J V...: outer input J's beats, element by element
+            std::string name;
+            int j = -1;
+            ok = (bool)(ss >> name >> j);
+            int k = unit_index(c, name);
+            ok = ok && k >= 0 && j >= 0 && j < c.units[k].inputs &&
+                int64s(ss, c.feeds[{k, j}]);
+        }
+        else if (key == "result")
+        {
+            // result U V...: its pushes, element by element
+            std::string name;
+            ok = (bool)(ss >> name);
+            int k = unit_index(c, name);
+            ok = ok && k >= 0 && int64s(ss, c.results[k]);
         }
         else if (key == "cycles") { in_cycles = true; }
         else { ok = false; }
@@ -516,7 +652,8 @@ static int64_t b_of(int i) { return (i * 5) % 11 - 5; }
 static std::unique_ptr<SnaxGroupDatapaths> dot_datapaths(const Case &c, const SnaxGroupRule &rule)
 {
     const SnaxType i64 = {64, true};
-    if (c.units.size() != 2 || c.units[0].inputs != 2 || c.units[1].inputs != 0 ||
+    if (!c.copies.empty() || c.units.size() != 2 || c.units[0].inputs != 2 ||
+        c.units[1].inputs != 0 ||
         c.links.size() != 1 || c.links[0].from != 0)
     {
         return nullptr;
@@ -803,6 +940,298 @@ static std::unique_ptr<SnaxGroupDatapaths> atax_datapaths(const Case &c, const S
     return g;
 }
 
+// A copy case's datapaths and data (copies lines): each unit a SnaxCopies of its datapath,
+// its outer ports by their beat maps, its links copy-major, a buffer per copy; per outer
+// input the beats it moves (on its unit's firing, a seed's take or a held row's first firing;
+// a sliced one's per pop, through one slicer a channel whose words the tb packs from the
+// beats), each output's pushes against the case's results
+struct CopyRun
+{
+    std::unique_ptr<SnaxGroupDatapaths> g;
+    std::vector<std::vector<std::vector<uint64_t>>> cur;   // per unit and outer input, its beat
+    std::vector<std::vector<size_t>> moved;                 // ... its beats moved
+    std::vector<size_t> pushed;                              // per unit, its outer pushes
+    struct Chan
+    {
+        size_t unit;
+        int input;
+        int col;
+        int bits;                       // a slice's
+        std::vector<SnaxSlicer> s;      // one a channel
+        size_t taken = 0;
+    };
+    std::vector<Chan> chans;            // per sliced input, the case's din order
+};
+
+static std::string words_hex(const std::vector<uint64_t> &w)
+{
+    std::string out;
+    char buf[24];
+    for (uint64_t x : w)
+    {
+        snprintf(buf, sizeof(buf), "%s%016llx", out.empty() ? "" : ":", (unsigned long long)x);
+        out += buf;
+    }
+    return out;
+}
+
+// Element e of a beat of n elements of t, from the case's numbers
+static std::vector<uint64_t> pack_beat(const std::vector<int64_t> &v, size_t at, int n, SnaxType t)
+{
+    std::vector<uint64_t> w(snax_beat_words(n, t), 0);
+    for (int e = 0; e < n; e++)
+    {
+        snax_lane_set(w.data(), t.width, e, at + e < v.size() ? (uint64_t)v[at + e] : 0);
+    }
+    return w;
+}
+
+// A unit's datapath input j: its outer input (its place among the unit's own), or -1 when a
+// link or a fork link feeds it (its outer ones but its seed first, its seed last)
+static int outer_of(const UnitLine &u, int j, int n_in)
+{
+    int plain = u.inputs - (int)u.seed;
+    return j < plain ? j : u.seed && j == n_in - 1 ? u.inputs - 1 : -1;
+}
+
+static int beat_elements(const std::vector<int> &copies, const std::vector<int> &beat, int lanes)
+{
+    std::vector<int> pos = snax_beat_positions(copies, std::vector<int>(beat.begin(),
+        beat.end() - 1), beat.back(), lanes);
+    return *std::max_element(pos.begin(), pos.end()) + 1;
+}
+
+static std::unique_ptr<CopyRun> copy_datapaths(const Case &c, const SnaxGroupRule &rule)
+{
+    if (c.copies.empty() || c.types.size() != c.units.size() || !c.forks.empty() ||
+        !c.halos.empty() || c.dout != 1)
+    {
+        return nullptr;
+    }
+    auto run = std::unique_ptr<CopyRun>(new CopyRun());
+    run->g.reset(new SnaxGroupDatapaths());
+    int n = 1;
+    for (int x : c.copies)
+    {
+        n *= x;
+    }
+    for (size_t k = 0; k < c.units.size(); k++)
+    {
+        const UnitLine &u = c.units[k];
+        const Case::Types &t = c.types[k];
+        if (!t.set)
+        {
+            return nullptr;
+        }
+        SnaxDatapathParams p;
+        p.in_types = t.in;
+        p.out_type = t.out;
+        p.op_type = t.at;
+        p.lanes = t.lanes;
+        p.op = t.op;
+        p.seed = u.seed;
+        p.rows = u.cfg.rows;
+        std::vector<SnaxCopyPort> ins;
+        run->cur.emplace_back(u.inputs);
+        run->moved.emplace_back(u.inputs, 0);
+        for (size_t j = 0; j < t.in.size(); j++)
+        {
+            int o = outer_of(u, j, t.in.size());
+            bool seed = u.seed && j + 1 == t.in.size();
+            int inner = seed ? snax_seed_lanes(u.datapath, t.lanes) : t.lanes;
+            bool held = false;
+            for (const SnaxGroupRule::Link &e : c.links)
+            {
+                held = held || (e.to == (int)k && e.to_input == (int)j && e.hold);
+            }
+            if (o >= 0)
+            {
+                auto b = c.beat_in.find({(int)k, o});
+                if (b == c.beat_in.end())
+                {
+                    return nullptr;
+                }
+                ins.push_back(snax_copy_port(c.copies, t.in[j], inner, b->second));
+                run->cur[k][o].assign(snax_beat_words(ins.back().elements(), t.in[j]), 0);
+            }
+            else
+            {
+                ins.push_back(snax_copy_port(c.copies, t.in[j], inner, {}, held ? 1 : inner, held));
+            }
+        }
+        auto b = c.beat_out.find(k);
+        SnaxCopyPort out = snax_copy_port(c.copies, t.out, snax_seed_lanes(u.datapath, t.lanes),
+            b == c.beat_out.end() ? std::vector<int>() : b->second);
+        std::vector<std::unique_ptr<SnaxDatapath>> each;
+        for (int x = 0; x < n; x++)
+        {
+            std::string why;
+            each.push_back(snax_datapath_new(u.datapath, p, &why));
+            if (!each.back())
+            {
+                printf("%s: unit %s: %s\n", c.name.c_str(), u.name.c_str(), why.c_str());
+                return nullptr;
+            }
+        }
+        run->g->units.emplace_back(new SnaxCopies(std::move(each), ins, out));
+    }
+    run->g->held.assign(c.links.size(), SnaxGroupDatapaths::Held());
+    for (size_t i = 0; i < c.links.size(); i++)
+    {
+        const SnaxGroupRule::Link &e = c.links[i];
+        const Case::Types &t = c.types[e.to];
+        SnaxType type = t.in[e.to_input];
+        int lanes = e.hold ? 1 : t.lanes;
+        run->g->held[i] = {e.hold ? t.lanes : 0, type, true};
+        if (!e.depth)
+        {
+            run->g->buffers.push_back(nullptr);
+            continue;
+        }
+        SnaxDatapathParams b;
+        b.in_types = {type};
+        b.out_type = type;
+        b.lanes = lanes;
+        b.depth = e.depth;
+        std::vector<std::unique_ptr<SnaxDatapath>> each;
+        for (int x = 0; x < n; x++)
+        {
+            std::string why;
+            each.push_back(snax_datapath_new("LinkBuffer", b, &why));
+        }
+        SnaxCopyPort side = snax_copy_port(c.copies, type, lanes, {});
+        run->g->buffers.emplace_back(new SnaxCopies(std::move(each), {side}, side));
+    }
+    // a sliced input: one slicer a channel, a slice of 64 / d_in bits each
+    for (const std::pair<int, int> &x : c.din)
+    {
+        CopyRun::Chan ch;
+        bool found = false;
+        for (size_t k = 0; !found && k < c.units.size(); k++)
+        {
+            for (int i = 0; !found && i < c.units[k].inputs; i++)
+            {
+                found = c.place[k][i] == x.first;
+                ch.unit = k;
+                ch.input = i;
+            }
+        }
+        const Case::Types &t = c.types[ch.unit];
+        int j = ch.input < c.units[ch.unit].inputs - (int)c.units[ch.unit].seed ? ch.input
+            : (int)t.in.size() - 1;
+        SnaxType type = t.in[j];
+        int per = 64 / (type.width * x.second);
+        int elems = beat_elements(c.copies, c.beat_in.at({(int)ch.unit, ch.input}),
+            c.units[ch.unit].seed && j + 1 == (int)t.in.size() ? snax_seed_lanes(
+            c.units[ch.unit].datapath, t.lanes) : t.lanes);
+        ch.col = x.first;
+        ch.bits = 64 / x.second;
+        ch.s.assign(elems / per, SnaxSlicer());
+        for (SnaxSlicer &sl : ch.s)
+        {
+            sl.d_in = x.second;
+        }
+        run->chans.push_back(ch);
+    }
+    run->pushed.assign(c.units.size(), 0);
+    run->g->wire(rule);
+    return run;
+}
+
+// One busy cycle of a copy case's datapaths with the rule's step; "" or what differs
+static std::string copy_cycle(const Case &c, CopyRun &r, const SnaxGroupRule::Step &step,
+    const CycleLine &l)
+{
+    std::string why;
+    std::vector<std::vector<const uint64_t *>> outer(c.units.size());
+    for (size_t k = 0; k < c.units.size(); k++)
+    {
+        const UnitLine &u = c.units[k];
+        const Case::Types &t = c.types[k];
+        for (int o = 0; o < u.inputs; o++)
+        {
+            bool seed = u.seed && o == u.inputs - 1;
+            bool hold = std::find(u.hold.begin(), u.hold.end(), o) != u.hold.end();
+            bool moves = seed ? step.units[k].seed : hold ? step.units[k].take : step.units[k].fire;
+            int j = seed ? (int)t.in.size() - 1 : o;
+            SnaxType type = t.in[j];
+            int elems = beat_elements(c.copies, c.beat_in.at({(int)k, o}), seed
+                ? snax_seed_lanes(u.datapath, t.lanes) : t.lanes);
+            const std::vector<int64_t> &feed = c.feeds.count({(int)k, o})
+                ? c.feeds.at({(int)k, o}) : std::vector<int64_t>();
+            CopyRun::Chan *ch = nullptr;
+            for (CopyRun::Chan &x : r.chans)
+            {
+                ch = x.unit == k && x.input == o ? &x : ch;
+            }
+            if (ch)
+            {
+                // NB (D217): every channel's slicer pops, then takes, together
+                bool open = ch->s[0].open(moves);
+                if (moves)
+                {
+                    std::vector<uint64_t> beat(r.cur[k][o].size(), 0);
+                    for (size_t x = 0; x < ch->s.size(); x++)
+                    {
+                        snax_lane_set(beat.data(), ch->bits, x, ch->s[x].pop());
+                    }
+                    std::vector<uint64_t> want = pack_beat(feed, r.moved[k][o] * elems, elems, type);
+                    if (beat != want)
+                    {
+                        why += c.units[k].name + " input " + std::to_string(o) + ": the slicers "
+                            "give pop " + std::to_string(r.moved[k][o]) + " apart from its beat; ";
+                    }
+                    r.cur[k][o] = beat;
+                    r.moved[k][o]++;
+                }
+                if (open && l.valid[ch->col])
+                {
+                    // word w of channel x: its slice of pops w * d ... w * d + d - 1
+                    const int d = ch->s[0].d_in;
+                    for (size_t x = 0; x < ch->s.size(); x++)
+                    {
+                        uint64_t word = 0;
+                        for (int i = 0; i < d; i++)
+                        {
+                            std::vector<uint64_t> b = pack_beat(feed, (ch->taken * d + i) *
+                                elems, elems, type);
+                            word |= snax_lane_get(b.data(), ch->bits, x) << (i * ch->bits);
+                        }
+                        ch->s[x].take(word);
+                    }
+                    ch->taken++;
+                }
+            }
+            else if (moves)
+            {
+                r.cur[k][o] = pack_beat(feed, r.moved[k][o]++ * elems, elems, type);
+            }
+            outer[k].push_back(r.cur[k][o].data());
+        }
+    }
+    r.g->cycle(step, outer);
+    for (size_t k = 0; k < c.units.size(); k++)
+    {
+        auto res = c.results.find(k);
+        if (!step.units[k].push || res == c.results.end())
+        {
+            continue;
+        }
+        const Case::Types &t = c.types[k];
+        int elems = beat_elements(c.copies, c.beat_out.at(k), snax_seed_lanes(
+            c.units[k].datapath, t.lanes));
+        std::vector<uint64_t> want = pack_beat(res->second, r.pushed[k] * elems, elems, t.out);
+        if (r.g->out(k) != want || (r.pushed[k] + 1) * elems > res->second.size())
+        {
+            why += c.units[k].name + ": push " + std::to_string(r.pushed[k]) + " is " +
+                words_hex(r.g->out(k)) + ", its copies' results " + words_hex(want) +
+                "; ";
+        }
+        r.pushed[k]++;
+    }
+    return why;
+}
+
 // The rule of the case's group; "" or why it refuses the graph
 static std::string configure(const Case &c, SnaxGroupRule &rule)
 {
@@ -850,6 +1279,7 @@ static int run(const Case &c)
     std::unique_ptr<SnaxGroupDatapaths> forked = fork_datapaths(c, rule);
     std::unique_ptr<SnaxGroupDatapaths> banked = bank_datapaths(c, rule);
     std::unique_ptr<SnaxGroupDatapaths> atax = atax_datapaths(c, rule);
+    std::unique_ptr<CopyRun> copied = copy_datapaths(c, rule);
     // atax's: the beats vmul and mac fired, the t pushed, the y rows pushed
     int vmul_fired = 0, mac_fired = 0, t_pushed = 0, y_pushed = 0;
     // the fork's: the rows fired, the sum's seeds taken, the Mac's sums so far and its pushes
@@ -1137,6 +1567,14 @@ static int run(const Case &c)
                     }
                     head_fired++;
                 }
+            }
+        }
+        if (busy && copied)
+        {
+            std::string why = copy_cycle(c, *copied, step, l);
+            if (!why.empty())
+            {
+                fail(why);
             }
         }
         if (busy && banked)
@@ -1433,6 +1871,23 @@ static int run(const Case &c)
             c.sums.size());
         errors++;
     }
+    for (size_t k = 0; copied && k < c.units.size(); k++)
+    {
+        auto res = c.results.find(k);
+        int elems = res == c.results.end() ? 1 : beat_elements(c.copies, c.beat_out.at(k),
+            snax_seed_lanes(c.units[k].datapath, c.types[k].lanes));
+        if (res != c.results.end() && copied->pushed[k] * elems != res->second.size())
+        {
+            printf("%s: %s pushed %zu beats, the case's results %zu\n", c.name.c_str(),
+                c.units[k].name.c_str(), copied->pushed[k], res->second.size() / elems);
+            errors++;
+        }
+    }
+    if (!c.copies.empty() && !copied)
+    {
+        printf("%s: its copies lines do not give a copy check\n", c.name.c_str());
+        errors++;
+    }
     if (next_expect < c.expects.size())
     {
         printf("%s: %zu run line(s) expected, %zu given\n", c.name.c_str(), c.expects.size(),
@@ -1458,7 +1913,7 @@ int main(int argc, char **argv)
         SnaxGroupRule rule;
         bool data = configure(c, rule).empty() && (dot_datapaths(c, rule) ||
             mac_datapaths(c, rule) || fork_datapaths(c, rule) || bank_datapaths(c, rule) ||
-            atax_datapaths(c, rule));
+            atax_datapaths(c, rule) || copy_datapaths(c, rule));
         printf("%s: %zu units, %zu cycles, %zu run(s)%s\n", c.name.c_str(), c.units.size(),
             c.cycles.size(), c.expects.size(), data ? ", data" : "");
     });

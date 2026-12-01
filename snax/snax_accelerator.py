@@ -56,7 +56,9 @@ from its CSRs (scalars, each [slot, words]); d_out, its outer output's results p
 word (1 unless packed); d_in, per input its pops per 64-bit word (1 unless sliced);
 broadcast, per input whether its reader's one lane goes to all lanes; hold, per input
 whether it is read once a bank row and kept; rows, a Mac's bank rows (1 without); carry,
-whether its seed is carried; its links as edges, each
+whether its seed is carried; a copied unit's copies (its levels' counts), beats (per input
+its beat map, its copy strides then its lane stride, [] for one a link feeds) and out_beat
+(its output's, [] when linked); its links as edges, each
 {from, to, to_input, depth}:
 the producer's and the consumer's names and the consumer's input it feeds,
 its index in that unit's inputs, with hold true into a held port; and its fork links,
@@ -147,6 +149,12 @@ def component_names(description) -> tuple:
     return shells, comps
 
 
+def beat(port) -> list:
+    """A copied unit's port's beat map as SnaxGroup takes it: its copy strides, then its lane
+    stride."""
+    return [*port.beat[0], port.beat[1]]
+
+
 def group_units(accelerator, group) -> tuple:
     """SnaxGroup's units, links, fork_links and halos properties for group (module doc)."""
     to = {link.to: link for link in group.links}
@@ -190,6 +198,11 @@ def group_units(accelerator, group) -> tuple:
             'broadcast': [p.broadcast for p in in_ports],
             'hold': [p.hold for p in in_ports], 'rows': u.params.get('rows', 1),
             'carry': any(p.carry for p in in_ports),
+            # a copied unit's levels and beat maps, [] on a link (copy-major there)
+            **({'copies': list(u.copies),
+                'beats': [[] if f'{u.name}.{p}' in to else beat(u.ports[p]) for p in ins],
+                'out_beat': [] if f'{u.name}.{out}' in frm else beat(out_port)}
+               if u.copies else {}),
         })
     links = []
     for x in group.links:

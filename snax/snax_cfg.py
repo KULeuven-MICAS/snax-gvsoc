@@ -99,7 +99,15 @@ accelerator.json, what the standard composite
                               a bank's, of the bits of rows, CARRY, a carried
                               seed's, of JOBS' width, then per scalar K1, or
                               K1_LO and K1_HI at 64 bits, its pin the slot, its
-                              width the type's bits, 32 a word)
+                              width the type's bits, 32 a word); copies (a
+                              copied unit's levels' counts, outermost first:
+                              that many datapaths in lockstep), and on
+                              each of its ports beat {copies, lane}: lane l of
+                              the copy (c_0, ..., c_n) is element l * lane +
+                              sum c_i * copies[i] of the port's beat, gap-free,
+                              an output shared by no level (gen.beat); its
+                              words are the beat's elements, or with d_in or
+                              d_out one channel per slice of 64 / (width * d)
     groups[].links[]          Link: name, from (an out port, "<unit>.<port>"),
                               to (an in port), depth (0 a wire, >= 1 a buffer)
     groups[].fork_links[]     ForkLink: name, to (a forked in port, not its
@@ -146,7 +154,8 @@ codes snax-forge's reader gives; each outer port's words per beat (lanes *
 its dtype's bits / 64) are its mover's num_channel (a fold's one-lane output:
 1); a held input (``hold``) is a broadcast input of a bank (outer, or a held link's), read
 once a row, and a carried seed (``carry``) a seed, 0 before CARRY jobs
-(gen.args, gen.hold, gen.seed); an outer output with d_out fills one
+(gen.args, gen.hold, gen.seed); a group's units are copied alike (gen.group), a
+halo's unit not at all (CfgTargetError, not modelled yet); an outer output with d_out fills one
 word with d_out results, on one channel, through SnaxGroup's packer; an outer input with d_in takes one
 word on one channel, d_in pops of its lanes through SnaxGroup's slicer, d_in
 the word's elements / lanes; a broadcast input (a lane-wise datapath's:
@@ -514,6 +523,22 @@ class Port:
     broadcast: bool = False
     hold: bool = False
     carry: bool = False
+    beat: tuple = None  # a copied unit's beat map: (copy strides, outermost first; lane stride)
+
+    def positions(self, copies) -> list:
+        """Each (copy, lane)'s element of the port's beat, copies outermost level first and the
+        lane fastest: l * lane + sum c_i * copies[i]; without a beat map, the lanes'."""
+        if self.beat is None:
+            return list(range(self.lanes))
+        strides, lane = self.beat
+        pos = [0]
+        for count, st in zip(copies, strides):
+            pos = [p + c * st for p in pos for c in range(count)]
+        return [p + k * lane for p in pos for k in range(self.lanes)]
+
+    def elements(self, copies) -> int:
+        """The elements of its beat: its stream's lanes, or a copied unit's beat map's."""
+        return self.stream_lanes if self.beat is None else max(self.positions(copies)) + 1
 
     @property
     def stream_lanes(self) -> int:
@@ -532,7 +557,8 @@ class Port:
 @dataclass(frozen=True)
 class Unit:
     """A unit of a group: its datapath, its ports by BRM port (in the BRM's order), its op
-    type (SimdLanes; None for a fold), params, timing and its R/W CSRs."""
+    type (SimdLanes; None for a fold), params, timing and its R/W CSRs; ``copies``, a copied
+    unit's levels' counts, outermost first (that many datapaths firing in lockstep)."""
 
     name: str
     brm: str
@@ -545,6 +571,12 @@ class Unit:
     csrs: list
     span: int = 1
     scalars: dict = field(default_factory=dict)
+    copies: tuple = ()
+
+    @property
+    def nb_copies(self) -> int:
+        """Its datapaths: the product of its copy levels, 1 without."""
+        return math.prod(self.copies)
 
     @property
     def seeded(self) -> bool:
@@ -1008,8 +1040,18 @@ def _port(node: _Node) -> Port:
     if (hold or carry) and direction != 'in':
         raise CfgTypeError(node.file, node.where('hold' if hold else 'carry'),
             'an input is held or carried (absent when false)')
+    beat = None
+    if 'beat' in node.value:
+        b = node.node('beat')
+        strides, lane = b.get('copies', list), b.get('lane', int)
+        if not strides or any(not isinstance(x, int) or isinstance(x, bool) or x < 0
+                              for x in strides) or lane < 0:
+            raise CfgTypeError(node.file, node.where('beat'),
+                f'{b.value}: a beat map is copies (a stride of 0 or more per copy level) and '
+                'lane (0 or more)')
+        beat = (tuple(strides), lane)
     return Port(port=node.get('port', str), dtype=dtype, lanes=lanes, dir=direction, d_out=d_out,
-                d_in=d_in, broadcast=broadcast, hold=hold, carry=carry)
+                d_in=d_in, broadcast=broadcast, hold=hold, carry=carry, beat=beat)
 
 
 def _unit(node: _Node) -> Unit:
@@ -1105,6 +1147,31 @@ def _unit(node: _Node) -> Unit:
             f'{[c.name for c in csrs]}: a fold without params.T has JOB_BEATS, any other unit '
             'none')
     unit_ports = {key: _port(ports.node(key)) for key in ports.value}
+    copies = node.get('copies', list, [])
+    if 'copies' in node.value and (not copies or any(
+            not isinstance(x, int) or isinstance(x, bool) or x < 1 for x in copies)):
+        raise CfgTypeError(node.file, node.where('copies'),
+            f'{copies}: a copied unit\'s levels, each a count of 1 or more (absent without copies)')
+    name = node.get('name', str)
+    # snax-forge's gen.beat, in its wording (its gen/accelerator.py's Unit)
+    for key, x in unit_ports.items():
+        if (x.beat is None) != (not copies) or (x.beat is not None
+                                                and len(x.beat[0]) != len(copies)):
+            raise CfgSlotError(node.file, f'{node.where("ports")}.{key}',
+                f'gen.beat: unit {name}: port {key} needs a beat map with one stride per copy '
+                f'level ({list(copies)})')
+        if x.beat is not None and x.dir == 'out' and any(
+                st == 0 and n > 1 for st, n in zip(x.beat[0], copies)):
+            raise CfgSlotError(node.file, f'{node.where("ports")}.{key}',
+                f'gen.beat: unit {name}: output {key} is shared by copies {list(copies)} (beat '
+                f'{x.beat}); each copy writes its own elements, so its memlet must use every '
+                'copy variable')
+        if x.beat is not None:
+            pos = sorted(set(x.positions(copies)))
+            if pos != list(range(len(pos))):
+                raise CfgSlotError(node.file, f'{node.where("ports")}.{key}',
+                    f"gen.beat: unit {name}: port {key}'s beat map {x.beat} leaves gaps in the "
+                    'beat; each position takes one element')
     carried = [k for k, x in unit_ports.items() if x.carry]
     mine = (['JOB_BEATS'] if fold and t is None else []) + (['ROWS'] if rows > 1 else []) + (
         ['CARRY'] if carried else [])
@@ -1156,9 +1223,9 @@ def _unit(node: _Node) -> Unit:
         raise CfgTargetError(node.file, node.where('timing'),
             f'gen.timing: latency {latency}, ii {ii}, span {span}; {datapath} here is latency '
             f'{want[0]}, ii 1, span {want[1]}')
-    return Unit(name=node.get('name', str), brm=node.get('brm', str), datapath=datapath,
+    return Unit(name=name, brm=node.get('brm', str), datapath=datapath,
                 ports=unit_ports, op_type=op_type, params=dict(params.value), latency=latency,
-                ii=ii, csrs=csrs, span=span, scalars=dict(scalars))
+                ii=ii, csrs=csrs, span=span, scalars=dict(scalars), copies=tuple(copies))
 
 
 def _link(node: _Node) -> Link:
@@ -1390,6 +1457,11 @@ def _check_links(node: _Node, acc: Accelerator):
         ports = {f'{u.name}.{k}': (p, dirs_of(u)[k]) for u in g.units
                  for k, p in u.ports.items()}
         parent = {u.name: u.name for u in g.units}
+        copied = {u.name: list(u.copies) for u in g.units}
+        if len({u.copies for u in g.units}) > 1:
+            fail('groups', f"gen.group: group {g.name}'s units are copied {copied}; the units of "
+                 'a group are copied alike, a link joining copy c of one unit to copy c of the '
+                 'next')
 
         def root(name):
             while parent[name] != name:
@@ -1508,6 +1580,11 @@ def _check_halo(node: _Node, acc: Accelerator, g: Group, h: Halo, ports: dict, l
              'the group, each once')
     unit = acc.unit(h.unit)
     first = ends[0][0]
+    if unit.copies:
+        raise CfgTargetError(node.file, node.where('groups'),
+            f'{what}: unit {unit.name} has copies {list(unit.copies)}; a halo on a copied unit is '
+            'not modelled yet: make the spatial maps around its lanes temporal '
+            '(interchange_map), or drop the halo (unhalo_read)')
     if unit.span != 1 or unit.params.get('rows', 1) > 1:
         fail(f'{unit.name} has span {unit.span} and {unit.params.get("rows", 1)} rows; a '
              "halo's taps are wires into a unit of span 1 and no bank")
@@ -1761,6 +1838,8 @@ def _port_words(accelerator: Accelerator, entry: str, output: bool, channels: in
     unit, _, name = entry.partition('.')
     u = accelerator.unit(unit)
     port = u.ports[name]
+    if u.copies:
+        return _copied_words(entry, port, u.copies, channels, mover)
     if port.d_out > 1:  # packed: d_out results of lanes x width bits fill one word
         bits = (1 if CATALOGUE[u.datapath].reduces else port.lanes) * port.width * port.d_out
         if bits != 64 or channels != 1:
@@ -1787,6 +1866,27 @@ def _port_words(accelerator: Accelerator, entry: str, output: bool, channels: in
     if bits // 64 != channels:
         return (f'{entry}: lanes {lanes} x {port.width} bits is {bits // 64} 64-bit words '
                 f'per beat, but {mover} has num_channel {channels}: they must match')
+    return None
+
+
+def _copied_words(entry: str, port: Port, copies: tuple, channels: int, mover: str):
+    """_port_words of a copied unit's port: its beat's elements (its beat map's) are whole
+    64-bit words, one a channel; with d_out or d_in, the 64 / (width x d) elements of a slice
+    are the beat's fastest bound, one slicer or packer a channel, so the beat is that many
+    channels."""
+    elems = port.elements(copies)
+    d = max(port.d_in, port.d_out)
+    if d > 1:
+        per = 64 // (port.width * d)
+        if per * port.width * d != 64 or elems % per or elems // per != channels:
+            return (f'{entry}: its beat of {elems} elements of {port.width} bits, a slice of '
+                    f'{per} sliced or packed {d} to a word, is {elems / per:g} channels, but '
+                    f'{mover} has num_channel {channels}')
+        return None
+    bits = elems * port.width
+    if bits % 64 != 0 or bits // 64 != channels:
+        return (f'{entry}: its beat of {elems} elements of {port.width} bits is {bits / 64:g} '
+                f'64-bit words, but {mover} has num_channel {channels}: they must match')
     return None
 
 

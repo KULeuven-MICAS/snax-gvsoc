@@ -1,0 +1,64 @@
+{
+ "design_point": "out/design/matmul_v3/design_point.json",
+ "tag": "snax_forge_matmul_v3",
+ "accelerators": [
+  {
+   "name": "mac",
+   "inputs": ["mac.a", "mac.b"],
+   "outputs": ["mac.out"],
+   "groups": [
+    {
+     "name": "mac",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 0, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 1, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 4, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 5, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "mac",
+       "brm": "mac",
+       "datapath": "Mac",
+       "copies": [8],
+       "ports": {
+        "a": {
+         "port": "a",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 8,
+         "d_in": 8,
+         "broadcast": true,
+         "hold": true,
+         "beat": {"copies": [1], "lane": 0}
+        },
+        "b": {
+         "port": "b",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 8,
+         "beat": {"copies": [0], "lane": 1}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 8,
+         "beat": {"copies": [8], "lane": 1}
+        }
+       },
+       "opType": "int32",
+       "params": {"accumulate": true, "regOut": false, "rows": 2},
+       "timing": {"latency": 1, "ii": 1, "span": 1},
+       "csrs": [
+        {"name": "JOB_BEATS", "access": "rw", "offset": 2, "width": 32},
+        {"name": "ROWS", "access": "rw", "offset": 3, "width": 2}
+       ]
+      }
+     ],
+     "links": []
+    }
+   ]
+  }
+ ]
+}
