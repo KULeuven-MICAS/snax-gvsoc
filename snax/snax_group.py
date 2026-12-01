@@ -28,7 +28,10 @@ class SnaxGroup(gvsoc.systree.Component):
         fold's seed in inputs, the last, or -1), output (the outer port's
         name, or "" when linked; each chain's sink has one), lanes,
         in_widths, in_signed, out_width, out_signed, op_width, op_signed, op,
-        accumulate, reg_out, rows (a Mac's bank rows; 1 without), hold
+        accumulate, reg_out, rows (a Mac's bank rows; 1 without), copies
+        (a copied unit's levels' counts, outermost first: a datapath per copy in
+        lockstep), beats (per input its beat map, its copy strides then its lane
+        stride, [] for one a link feeds) and out_beat (its output's), hold
         (per input, read once a bank row and kept), carry (its seed
         carried), k (SimdLanes' constant at one stream, decimal;
         "" at two), k1 and k2 (axpby's baked, decimal; "" when not baked),

@@ -52,6 +52,20 @@
 //                                   link's (its one-lane beat popped into the
 //                                   hold register); never the seed or forked;
 //                                   absent, false
+//                copies             optional: a copied unit's levels' counts,
+//                                   outermost first (D217): one datapath per
+//                                   copy, all on the rule's enables
+//                                   (snax_group.hpp's SnaxCopies)
+//                beats, out_beat    with copies: per input, and its output,
+//                                   its beat map, [strides..., lane] (lane l
+//                                   of copy (c_i) is element l * lane +
+//                                   sum c_i * strides[i] of the beat), or []
+//                                   on a link (copy-major: a link joins copy
+//                                   c to copy c, a buffer per copy); an outer
+//                                   port's beat is its map's elements, sliced
+//                                   or packed one channel a slice of
+//                                   64 / (width x d) elements, one slicer or
+//                                   packer a channel; no halo
 //                rows               optional: a Mac's bank rows R, its
 //                                   ROWS from the start; absent, 1
 //                carry              optional: its seed is carried, the
@@ -193,7 +207,11 @@ private:
         int words;
         std::vector<uint64_t> beat;
         bool seed = false;
-        SnaxSlicer slicer;
+        // with d_in above 1 one slicer per channel, all popping and taking together (D217: a
+        // copied unit's beat of channels x 64 / d_in bits; one channel without copies)
+        std::vector<SnaxSlicer> slicers = std::vector<SnaxSlicer>(1);
+        std::vector<uint64_t> words_in;     // the reader's words a slicer take moves
+        bool copied = false;    // its unit's: the beat as its map takes it, no broadcast wires
         long word_id = -1;
         bool broadcast = false;
         bool hold = false;      // held for a bank row: moved on the rule's take
@@ -217,7 +235,10 @@ private:
         uint32_t results = 0;
         uint32_t rate = 1;
         uint32_t pushes = 0;
-        SnaxPacker packer;
+        // with d_out above 1 one packer per channel, all pushing and sending together (D217);
+        // one channel without copies
+        std::vector<SnaxPacker> packers = std::vector<SnaxPacker>(1);
+        std::vector<uint64_t> words_out;    // the words a sending push moves
     };
 
     std::vector<OuterIn> in_itf;        // sized once, before any port is registered
@@ -245,6 +266,7 @@ private:
     // in accelerator.json) its firings and its pushes
     int64_t total_classes[SnaxGroupRule::NB_CLASSES];
     std::vector<std::string> unit_names;
+    std::vector<int> unit_copies;       // per unit: its copies, 1 without
     std::vector<int64_t> unit_firings;
     std::vector<int64_t> unit_pushes;
 };
@@ -296,6 +318,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
     std::vector<std::vector<int>> linked(units.size());     // per unit, its inputs left ""
     std::vector<std::vector<bool>> held_link(units.size()); // per unit and input: a held link's
     std::vector<int> outputs;
+    std::vector<std::vector<int>> levels;   // per unit, its copy levels (none without)
     size_t at = 0;
     std::string described;
     for (size_t k = 0; k < units.size(); k++)
@@ -344,6 +367,50 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         {
             this->trace.fatal("Property %s.hold: one per input (%ld)\n", w.c_str(), ins.size());
         }
+        // NB (D217): a copied unit's levels, and per input and its output a beat map,
+        // [strides..., lane] ([] on a link: copy-major)
+        js::Config *copies_prop = u->get("copies");
+        std::vector<int> copies;
+        int nb_copies = 1;
+        for (js::Config *c : copies_prop ? this->props.as_list(copies_prop, w + ".copies")
+            : std::vector<js::Config *>())
+        {
+            copies.push_back(this->props.as_int(c, w + ".copies"));
+            nb_copies *= copies.back();
+            if (copies.back() < 1)
+            {
+                this->trace.fatal("Property %s.copies: a level of %d; each is 1 or more\n",
+                    w.c_str(), copies.back());
+            }
+        }
+        auto beat_of = [&](js::Config *b, const std::string &at) {
+            std::vector<int> v;
+            for (js::Config *x : this->props.as_list(b, at))
+            {
+                v.push_back(this->props.as_int(x, at));
+            }
+            if (!v.empty() && (copies.empty() || v.size() != copies.size() + 1))
+            {
+                this->trace.fatal("Property %s: %ld values; a copied unit's beat map is a stride "
+                    "per copy level (%ld) and the lane's, or [] on a link\n", at.c_str(),
+                    v.size(), copies.size());
+            }
+            return v;
+        };
+        js::Config *beats_prop = u->get("beats");
+        std::vector<js::Config *> beat_list = beats_prop ? this->props.as_list(beats_prop,
+            w + ".beats") : std::vector<js::Config *>();
+        if ((!copies.empty() || beats_prop) && beat_list.size() != ins.size())
+        {
+            this->trace.fatal("Property %s.beats: one per input (%ld) on a copied unit, none "
+                "without copies\n", w.c_str(), ins.size());
+        }
+        js::Config *out_beat_prop = u->get("out_beat");
+        std::vector<int> out_beat = out_beat_prop ? beat_of(out_beat_prop, w + ".out_beat")
+            : std::vector<int>();
+        std::vector<SnaxCopyPort> copy_ins;
+        this->unit_copies.push_back(nb_copies);
+        levels.push_back(copies);
         js::Config *rows_prop = u->get("rows");
         p.rows = rows_prop ? this->props.as_int(rows_prop, w + ".rows") : 1;
         if (p.rows < 1)
@@ -388,6 +455,31 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             held_link[k].push_back(hold && port.empty());
             // the lanes its stream moves a beat: one for a broadcast, a seed its output's
             int lanes = broadcast ? 1 : is_seed ? snax_seed_lanes(datapath, p.lanes) : p.lanes;
+            // a copied unit's: one copy's lanes at the datapath, its place in the beat by its
+            // map (outer, or a fork link's), copy-major on a link (a held one's one lane)
+            int elems = lanes, channels = 1;
+            if (!copies.empty())
+            {
+                std::vector<int> beat = beat_of(beat_list[i], w + ".beats[" + std::to_string(i) +
+                    "]");
+                int inner = is_seed ? snax_seed_lanes(datapath, p.lanes) : p.lanes;
+                copy_ins.push_back(snax_copy_port(copies, p.in_types.back(), inner, beat,
+                    hold ? 1 : inner, hold));
+                elems = copy_ins.back().elements();
+                if (beat.empty() && !port.empty())
+                {
+                    this->trace.fatal("Property %s.beats[%ld]: [], but the input is outer; a "
+                        "copied unit's outer input has its beat map\n", w.c_str(), i);
+                }
+                int per = 64 / (p.in_types.back().width * d_in);
+                lanes = d_in > 1 ? per : elems;
+                channels = d_in > 1 && elems % per == 0 ? elems / per : 1;
+                if (d_in > 1 && elems % per)
+                {
+                    this->trace.fatal("Property %s.d_in[%ld]: %d; its beat of %d elements is not "
+                        "whole slices of %d, one a channel\n", w.c_str(), i, d_in, elems, per);
+                }
+            }
             if ((d_in != 1 && d_in != 2 && d_in != 4 && d_in != 8) ||
                 (d_in > 1 && (port.empty() || lanes * p.in_types.back().width * d_in != 64)))
             {
@@ -405,7 +497,8 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
                 linked[k].push_back(i);
                 continue;
             }
-            int words = d_in > 1 ? 1 : snax_words(lanes, p.in_types.back());
+            int words = d_in > 1 ? channels : copies.empty() ? snax_words(lanes,
+                p.in_types.back()) : snax_beat_words(elems, p.in_types.back());
             size_t x = std::find(in_names.begin(), in_names.end(), port) - in_names.begin();
             if (x < at)
             {
@@ -413,7 +506,8 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
                 OuterIn &o = this->in_itf[x];
                 const SnaxType &t = p.in_types.back();
                 if (is_seed || o.seed || hold || o.hold || o.words != words ||
-                    o.slicer.d_in != d_in || o.broadcast != broadcast || o.type.width != t.width ||
+                    o.slicers[0].d_in != d_in || o.broadcast != broadcast ||
+                    o.copied != !copies.empty() || o.type.width != t.width ||
                     o.type.is_signed != t.is_signed || o.lanes != p.lanes ||
                     std::find(o.units.begin(), o.units.end(), k) != o.units.end())
                 {
@@ -431,13 +525,21 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             o.units = {k};
             o.seed = is_seed;
             o.words = words;
-            o.slicer.d_in = d_in;
-            o.beat.assign(o.words, 0);
+            o.slicers.assign(channels, SnaxSlicer());
+            for (SnaxSlicer &x : o.slicers)
+            {
+                x.d_in = d_in;
+            }
+            o.words_in.assign(channels, 0);
+            o.copied = !copies.empty();
+            // a sliced beat is its slices, one a channel: one word without copies
+            o.beat.assign(o.copied ? snax_beat_words(elems, p.in_types.back()) : d_in > 1 ? 1
+                : o.words, 0);
             o.broadcast = broadcast;
             o.hold = hold;
             o.type = p.in_types.back();
             o.lanes = p.lanes;
-            o.wide.assign(broadcast ? snax_words(p.lanes, o.type) : 0, 0);
+            o.wide.assign(broadcast && !o.copied ? snax_words(p.lanes, o.type) : 0, 0);
             this->new_master_port(port, &o.itf);
             this->unit_ins.back().push_back(at++);
         }
@@ -523,6 +625,19 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             this->trace.fatal("Property %s.datapath: %s: %s\n", w.c_str(), datapath.c_str(),
                 why.c_str());
         }
+        if (!copies.empty())
+        {
+            // NB (D217): one datapath per copy, all under the rule's one set of enables
+            std::vector<std::unique_ptr<SnaxDatapath>> each;
+            each.push_back(std::move(dp));
+            for (int c = 1; c < nb_copies; c++)
+            {
+                each.push_back(snax_datapath_new(datapath, p, &why));
+            }
+            SnaxCopyPort out_port = snax_copy_port(copies, p.out_type,
+                snax_seed_lanes(datapath, p.lanes), out_beat);
+            dp.reset(new SnaxCopies(std::move(each), copy_ins, out_port));
+        }
         SnaxGroupRule::UnitCfg c;
         c.latency = this->props.int_prop(u, "latency", w);
         c.ii = this->props.int_prop(u, "ii", w);
@@ -556,13 +671,32 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             o.unit = k;
             o.words = dp->out_words;
             o.beat.assign(o.words, 0);
-            o.packer.d_out = this->props.int_prop(u, "d_out", w);
-            int d = o.packer.d_out;
-            if ((d != 1 && d != 2 && d != 4 && d != 8) || (d > 1 && dp->out_words != 1))
+            int d = this->props.int_prop(u, "d_out", w);
+            // a copied unit's packed beat: one packer per channel, each a slice of
+            // 64 / (width x d) elements
+            int channels = 1;
+            if (!copies.empty() && d > 1)
+            {
+                int elems = snax_copy_port(copies, p.out_type, snax_seed_lanes(datapath,
+                    p.lanes), out_beat).elements();
+                int per = 64 / (p.out_type.width * d);
+                channels = per >= 1 && per * p.out_type.width * d == 64 && elems % per == 0
+                    ? elems / per : 0;
+            }
+            if ((d != 1 && d != 2 && d != 4 && d != 8) || (d > 1 && copies.empty() &&
+                dp->out_words != 1) || channels == 0)
             {
                 this->trace.fatal("Property %s.d_out: %d, must be 1, 2, 4 or 8, and above 1 "
-                    "only on a one-word result (%d words)\n", w.c_str(), d, dp->out_words);
+                    "only on a one-word result (%d words) or a copied beat of whole slices\n",
+                    w.c_str(), d, dp->out_words);
             }
+            o.packers.assign(channels, SnaxPacker());
+            for (SnaxPacker &x : o.packers)
+            {
+                x.d_out = d;
+            }
+            o.words_out.assign(channels, 0);
+            o.words = d > 1 ? channels : o.words;
         }
         this->data.units.push_back(std::move(dp));
         names.push_back(name);
@@ -634,7 +768,14 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         const int lanes = e.hold ? 1 : params[e.to].lanes;
         const SnaxDatapath *src = this->data.units[e.from].get();
         const SnaxDatapath *dst = this->data.units[e.to].get();
-        int takes = e.hold ? snax_words(1, type) : dst->in_words[e.to_input];
+        // NB (D217): copy c of one unit to copy c of the next, copy-major, a buffer per copy
+        const std::vector<int> &copied = levels[e.to];
+        if (levels[e.from] != copied)
+        {
+            this->trace.fatal("Property %s: units[%d] and units[%d] are not copied alike; a link "
+                "joins copy c of one unit to copy c of the next\n", w.c_str(), e.from, e.to);
+        }
+        int takes = e.hold && copied.empty() ? snax_words(1, type) : dst->in_words[e.to_input];
         if (src->out_words != takes)
         {
             this->trace.fatal("Property %s: the link carries %d words a beat, units[%d].inputs[%d] "
@@ -650,9 +791,20 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             b.depth = e.depth;
             std::string why;
             buffer = snax_datapath_new("LinkBuffer", b, &why);
+            if (!copied.empty())
+            {
+                std::vector<std::unique_ptr<SnaxDatapath>> each;
+                each.push_back(std::move(buffer));
+                for (int c = 1; c < this->unit_copies[e.to]; c++)
+                {
+                    each.push_back(snax_datapath_new("LinkBuffer", b, &why));
+                }
+                SnaxCopyPort side = snax_copy_port(copied, type, lanes, {});
+                buffer.reset(new SnaxCopies(std::move(each), {side}, side));
+            }
         }
         this->data.buffers.push_back(std::move(buffer));
-        this->data.held.push_back({e.hold ? params[e.to].lanes : 0, type});
+        this->data.held.push_back({e.hold ? params[e.to].lanes : 0, type, !copied.empty()});
         edges.push_back(e);
         described += "; " + names[e.from] + " -> " + names[e.to] + " depth " +
             std::to_string(e.depth) + (e.hold ? " held" : "");
@@ -698,7 +850,8 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         const std::vector<size_t> &head_ins = this->unit_ins[o.units[0]];
         e.from_input = std::find(head_ins.begin(), head_ins.end(), x) - head_ins.begin();
         const SnaxType &type = params[e.to].in_types[e.to_input];
-        int words = o.broadcast ? snax_words(o.lanes, o.type) : o.words;
+        int words = o.copied ? (int)o.beat.size() : o.broadcast ? snax_words(o.lanes, o.type)
+            : o.words;
         if (o.type.width != type.width || o.type.is_signed != type.is_signed ||
             words != this->data.units[e.to]->in_words[e.to_input] || held_link[e.to][e.to_input])
         {
@@ -710,7 +863,9 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         SnaxDatapathParams b;
         b.in_types = {type};
         b.out_type = type;
-        b.lanes = params[e.to].lanes;
+        // a copied fork's buffer holds the reader's beat as it comes, which its consumer's
+        // map cuts (D217)
+        b.lanes = o.copied ? (int)o.beat.size() * 64 / type.width : params[e.to].lanes;
         b.depth = e.depth;
         std::string why;
         this->data.fork_buffers.push_back(snax_datapath_new("LinkBuffer", b, &why));
@@ -742,6 +897,12 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         }
         const SnaxDatapathParams &p = params[x.to];
         int nb_in = p.in_types.size();
+        if (!levels[x.to].empty())
+        {
+            this->trace.fatal("Property %s.to: \"%s\" is copied; a halo on a copied unit is not "
+                "modelled yet: make the spatial maps around its lanes temporal "
+                "(interchange_map), or drop the halo (unhalo_read)\n", w.c_str(), to.c_str());
+        }
         bool ok = x.taps.size() >= 2 && x.held >= 1 && cfgs[x.to].span == 1 && p.rows == 1;
         for (size_t t = 0; ok && t < x.taps.size(); t++)
         {
@@ -864,7 +1025,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         for (size_t i : this->unit_ins[k])
         {
             OuterIn &o = this->in_itf[i];
-            this->outer[k].push_back(o.broadcast ? o.wide.data() : o.beat.data());
+            this->outer[k].push_back(o.broadcast && !o.copied ? o.wide.data() : o.beat.data());
         }
     }
     this->csr_base = this->props.int_prop(this->get_js_config(), "csr_base", "");
@@ -895,11 +1056,17 @@ void SnaxGroup::reset(bool active)
             o.pushes = 0;
             o.results = 0;
             o.rate = 1;
-            o.packer.clear();
+            for (SnaxPacker &x : o.packers)
+            {
+                x.clear();
+            }
         }
         for (OuterIn &o : this->in_itf)
         {
-            o.slicer.clear();
+            for (SnaxSlicer &x : o.slicers)
+            {
+                x.clear();
+            }
             o.word_id = -1;
         }
         this->line_class = -1;
@@ -936,9 +1103,9 @@ void SnaxGroup::snap(int64_t mark)
     for (size_t k = 0; k < this->unit_names.size(); k++)
     {
         this->ev.summary.msg(vp::Trace::LEVEL_INFO,
-            "%ld snap mark=%ld unit=%s firings=%ld pushes=%ld\n", cycle, (long)mark,
+            "%ld snap mark=%ld unit=%s firings=%ld pushes=%ld copies=%d\n", cycle, (long)mark,
             this->unit_names[k].c_str(), (long)this->unit_firings[k],
-            (long)this->unit_pushes[k]);
+            (long)this->unit_pushes[k], this->unit_copies[k]);
     }
 }
 
@@ -1051,7 +1218,10 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
                     _this->rule.rows[o.unit];
                 o.rate = _this->rule.count() / o.results;
                 o.pushes = 0;
-                o.packer.clear();
+                for (SnaxPacker &x : o.packers)
+                {
+                    x.clear();
+                }
                 rates += (rates.empty() ? "" : ",") + std::to_string(o.rate);
             }
             _this->trace.msg(vp::Trace::LEVEL_DEBUG, "Start at cycle %ld: JOBS %u, %ld T\n", cycle,
@@ -1061,7 +1231,10 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
             _this->first_fire = _this->last_fire = -1;
             for (OuterIn &o : _this->in_itf)
             {
-                o.slicer.clear();
+                for (SnaxSlicer &x : o.slicers)
+                {
+                    x.clear();
+                }
                 o.word_id = -1;
             }
             _this->line_class = -1;
@@ -1117,7 +1290,7 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
         // of its units'; a halo's source's goes to the rule apart
         for (OuterIn &o : _this->in_itf)
         {
-            bool there = o.slicer.d_in > 1 ? o.slicer.full : _this->probe(o.itf, false);
+            bool there = o.slicers[0].d_in > 1 ? o.slicers[0].full : _this->probe(o.itf, false);
             if (o.halo >= 0)
             {
                 _this->halo_in[o.halo] = there;
@@ -1133,7 +1306,7 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
         for (OuterOut &o : _this->out_itf)
         {
             bool last = o.pushes + 1 == o.results;
-            _this->room[o.unit] = !o.packer.sending(last) || _this->probe(o.itf, true);
+            _this->room[o.unit] = !o.packers[0].sending(last) || _this->probe(o.itf, true);
         }
 
         const SnaxGroupRule::Step &step = _this->rule.step(cycle, inputs, seeds, holds,
@@ -1173,12 +1346,18 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
             size_t k = o.units[0];
             bool moved = o.halo >= 0 ? step.halos[o.halo].pop : o.seed ? step.units[k].seed
                 : o.hold ? step.units[k].take : step.units[k].fire;
-            bool sliced = o.slicer.d_in > 1;
-            bool open = sliced && o.slicer.open(moved);
+            bool sliced = o.slicers[0].d_in > 1;
+            bool open = sliced && o.slicers[0].open(moved);
             o.id = -1;
             if (moved && sliced)
             {
-                o.beat[0] = o.slicer.pop();
+                // channel ch's slice, 64 / d_in bits, at bit ch * 64 / d_in of the beat
+                const int bits = 64 / o.slicers[0].d_in;
+                std::fill(o.beat.begin(), o.beat.end(), 0);
+                for (size_t ch = 0; ch < o.slicers.size(); ch++)
+                {
+                    snax_lane_set(o.beat.data(), bits, ch, o.slicers[ch].pop());
+                }
                 o.id = o.word_id;
             }
             else if (moved)
@@ -1198,9 +1377,11 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
             }
             if (open && _this->probe(o.itf, false))
             {
-                uint64_t word;
-                _this->move(o.itf, false, &word, 1);
-                o.slicer.take(word);
+                _this->move(o.itf, false, o.words_in.data(), o.words_in.size());
+                for (size_t ch = 0; ch < o.slicers.size(); ch++)
+                {
+                    o.slicers[ch].take(o.words_in[ch]);
+                }
                 o.word_id = snax_arg_get(&_this->beat_req, SNAX_ARG_TAG) == SNAX_TAG_BEAT
                     ? (long)snax_arg_get(&_this->beat_req, SNAX_ARG_ID) : -1L;
             }
@@ -1242,14 +1423,24 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
             std::vector<uint64_t> &out = o.beat;
             std::copy(result.begin(), result.end(), out.begin());
             bool last = o.pushes + 1 == o.results;
-            uint64_t word;
-            if (o.packer.d_out == 1)
+            if (o.packers[0].d_out == 1)
             {
                 _this->move(o.itf, true, out.data(), o.words);
             }
-            else if (o.packer.push(out[0], last, &word))
+            else
             {
-                _this->move(o.itf, true, &word, 1);
+                // channel ch packs the beat's slice ch, 64 / d_out bits; all send together
+                const int bits = 64 / o.packers[0].d_out;
+                bool sent = false;
+                for (size_t ch = 0; ch < o.packers.size(); ch++)
+                {
+                    sent = o.packers[ch].push(snax_lane_get(out.data(), bits, ch), last,
+                        &o.words_out[ch]);
+                }
+                if (sent)
+                {
+                    _this->move(o.itf, true, o.words_out.data(), o.words_out.size());
+                }
             }
             if (_this->ev.beats.get_active())
             {
