@@ -1678,6 +1678,137 @@ class Sets(unittest.TestCase):
 
 
 
+class Copies(unittest.TestCase):
+    """A copied unit (D217): forge/matmul_v4's inner array (mul and sum, 8 x 8 copies) and
+    matmul_v3's outer array (a bank Mac, 8 copies, its a a broadcast sliced per channel), then
+    each beat map snax-forge refuses in its words (gen.beat), a group not copied alike, a beat
+    that is not its mover's channels, and a halo on a copied unit (not modelled yet)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def load(self, design, edit=None):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp.name)) / design
+        shutil.copytree(FORGE / design, folder)
+        acc = json.loads((folder / "accelerator.json").read_text())
+        if edit is not None:
+            edit(acc)
+        (folder / "accelerator.json").write_text(json.dumps(acc))
+        (slot,) = snax_cfg.load(folder / "snax_forge.hjson").cores[0].accelerators
+        return slot.description
+
+    def fails(self, design, edit, kind, text):
+        with self.assertRaises(kind) as ctx:
+            self.load(design, edit)
+        self.assertIn(text, ctx.exception.why)
+
+    @staticmethod
+    def unit(acc, k=0):
+        return acc["accelerators"][0]["groups"][0]["units"][k]
+
+    def test_read(self):
+        (acc,) = self.load("matmul_v4").accelerators
+        mul, total = acc.unit("mul"), acc.unit("sum")
+        self.assertEqual((mul.copies, total.copies, mul.nb_copies), ((8, 8), (8, 8), 64))
+        self.assertEqual({k: p.beat for k, p in mul.ports.items()},
+                         {"a": ((8, 0), 1), "b": ((0, 1), 8), "out": ((64, 8), 1)})
+        self.assertEqual(total.ports["out"].beat, ((8, 1), 0))
+        # B's columns are the copies inside each word: copy (m, n) lane l is element 8 l + n
+        self.assertEqual(mul.ports["b"].positions(mul.copies)[:10], [0, 8, 16, 24, 32, 40, 48,
+                                                                     56, 1, 9])
+        self.assertEqual([mul.ports[p].elements(mul.copies) for p in ("a", "b", "out")],
+                         [64, 64, 512])
+        self.assertEqual(total.ports["out"].elements(total.copies), 64)
+        (acc,) = self.load("matmul_v3").accelerators
+        mac = acc.unit("mac")
+        self.assertEqual((mac.copies, mac.ports["a"].beat, mac.ports["a"].d_in), ((8,), ((1,), 0),
+                                                                                 8))
+        self.assertEqual(mac.ports["a"].positions(mac.copies)[:9], [0] * 8 + [1])
+        self.assertEqual(mac.ports["a"].elements(mac.copies), 8)  # 8 channels, a slice each
+
+    def test_gen_beat(self):
+        """A missing beat map, one of the wrong length, one on a unit without copies, an output
+        shared by copies and a beat with a gap: snax-forge's Unit's sentences."""
+        def drop(acc):
+            del self.unit(acc)["ports"]["a"]["beat"]
+
+        def short(acc):
+            self.unit(acc)["ports"]["a"]["beat"]["copies"] = [8]
+
+        def uncopied(acc):
+            del self.unit(acc)["copies"]
+
+        for edit in (drop, short):
+            with self.subTest(edit.__name__):
+                self.fails("matmul_v4", edit, snax_cfg.CfgSlotError, "gen.beat: unit mul: port "
+                           "a needs a beat map with one stride per copy level ([8, 8])")
+        self.fails("matmul_v4", uncopied, snax_cfg.CfgSlotError,
+                   "gen.beat: unit mul: port a needs a beat map with one stride per copy level "
+                   "([])")
+
+        def shared(acc):
+            self.unit(acc, 1)["ports"]["out"]["beat"]["copies"] = [8, 0]
+
+        self.fails("matmul_v4", shared, snax_cfg.CfgSlotError,
+                   "gen.beat: unit sum: output out is shared by copies [8, 8] (beat ((8, 0), 0)); "
+                   "each copy writes its own elements, so its memlet must use every copy variable")
+
+        def gap(acc):
+            self.unit(acc)["ports"]["a"]["beat"]["copies"] = [16, 0]
+
+        self.fails("matmul_v4", gap, snax_cfg.CfgSlotError,
+                   "gen.beat: unit mul: port a's beat map ((16, 0), 1) leaves gaps in the beat; "
+                   "each position takes one element")
+
+        def negative(acc):
+            self.unit(acc)["ports"]["a"]["beat"]["lane"] = -1
+
+        self.fails("matmul_v4", negative, snax_cfg.CfgTypeError, "a beat map is copies")
+
+    def test_copied_alike(self):
+        def apart(acc):
+            u = self.unit(acc, 1)
+            u["copies"] = [64]
+            for p in u["ports"].values():
+                p["beat"]["copies"] = [p["beat"]["copies"][1]]
+
+        self.fails("matmul_v4", apart, snax_cfg.CfgSlotError, "gen.group: group matmul's units "
+                   "are copied {'mul': [8, 8], 'sum': [64]}; the units of a group are copied "
+                   "alike")
+
+    def test_words(self):
+        """A copied port's beat is its beat map's elements in 64-bit words, one a channel (sum.out
+        64 int32, 32); a sliced one a channel a slice (matmul_v3's a, 8)."""
+        for design, edit, text in (
+                ("matmul_v4", lambda acc: self.unit(acc)["ports"]["a"].update(dtype="int16"),
+                 "mul.a: its beat of 64 elements of 16 bits is 16 64-bit words, but set "
+                 "matmul's data_reader_params[0] has num_channel 8: they must match"),
+                ("matmul_v3", lambda acc: self.unit(acc)["ports"]["a"].update(d_in=4),
+                 "mac.a: its beat of 8 elements of 8 bits, a slice of 2 sliced or packed 4 to a "
+                 "word, is 4 channels, but set mac's data_reader_params[0] has num_channel 8")):
+            with self.subTest(design):
+                with self.assertRaises(snax_cfg.SnaxCfgError) as ctx:
+                    self.load(design, edit)
+                self.assertIn(text, ctx.exception.why)
+
+    def test_a_halo_on_a_copied_unit(self):
+        acc = blur_acc()
+        u = acc["accelerators"][0]["groups"][0]["units"][0]
+        u["copies"] = [2]
+        for p in u["ports"].values():
+            p["beat"] = {"copies": [8], "lane": 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(snax_cfg.CfgTargetError) as ctx:
+                snax_cfg.load(write_design(Path(tmp), acc, streamer([2], [2]), 2, 2))
+        self.assertIn("gen.halo: group rowblur's halo Y: unit rowblur has copies [2]; a halo on a "
+                      "copied unit is not modelled yet: make the spatial maps around its lanes "
+                      "temporal (interchange_map), or drop the halo (unhalo_read)",
+                      ctx.exception.why)
+
+
 class OldForm(unittest.TestCase):
     """A slot with snax_streamer_cfg and its own CSR counts in place of snax_streamer_sets is
     one set named after the slot, as snaxgen reads it."""
