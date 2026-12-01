@@ -1679,7 +1679,7 @@ class Sets(unittest.TestCase):
 
 
 class Copies(unittest.TestCase):
-    """A copied unit (D217): forge/matmul_v4's inner array (mul and sum, 8 x 8 copies) and
+    """A copied unit: forge/matmul_v4's inner array (mul and sum, 8 x 8 copies) and
     matmul_v3's outer array (a bank Mac, 8 copies, its a a broadcast sliced per channel), then
     each beat map snax-forge refuses in its words (gen.beat), a group not copied alike, a beat
     that is not its mover's channels, and a halo on a copied unit (not modelled yet)."""

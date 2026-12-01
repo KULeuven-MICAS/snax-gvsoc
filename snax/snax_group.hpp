@@ -1112,7 +1112,7 @@ inline void snax_broadcast(const uint64_t *beat, int lanes, SnaxType t, uint64_t
 }
 
 
-// The elements of a beat map (D217): with a copied unit's levels' counts and the port's
+// The elements of a beat map: with a copied unit's levels' counts and the port's
 // strides (outermost first) and its lane stride, lane l of the copy (c_0, ..., c_n) is element
 // l * lane + sum c_i * strides[i] of the port's beat, for each copy (the last level fastest)
 // and lane in turn
@@ -1163,7 +1163,7 @@ struct SnaxCopyPort
     }
 };
 
-// SnaxCopies: a copied unit (D217), one datapath per copy, each evaluated and clocked with the
+// SnaxCopies: a copied unit, one datapath per copy, each evaluated and clocked with the
 // same enables, so the copies fire in lockstep under the group's one rule. Its ports carry the
 // beat as the group sees it: input j's copy c lane l is element ins[j].pos[c * lanes + l] of
 // the input's beat (its beat map's, so a shared level's copies take the same elements and a

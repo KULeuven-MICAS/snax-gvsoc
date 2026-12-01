@@ -101,7 +101,7 @@ accelerator.json, what the standard composite
                               K1_LO and K1_HI at 64 bits, its pin the slot, its
                               width the type's bits, 32 a word); copies (a
                               copied unit's levels' counts, outermost first:
-                              that many datapaths in lockstep, D217), and on
+                              that many datapaths in lockstep), and on
                               each of its ports beat {copies, lane}: lane l of
                               the copy (c_0, ..., c_n) is element l * lane +
                               sum c_i * copies[i] of the port's beat, gap-free,
@@ -1873,7 +1873,7 @@ def _copied_words(entry: str, port: Port, copies: tuple, channels: int, mover: s
     """_port_words of a copied unit's port: its beat's elements (its beat map's) are whole
     64-bit words, one a channel; with d_out or d_in, the 64 / (width x d) elements of a slice
     are the beat's fastest bound, one slicer or packer a channel, so the beat is that many
-    channels (D217)."""
+    channels."""
     elems = port.elements(copies)
     d = max(port.d_in, port.d_out)
     if d > 1:

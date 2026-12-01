@@ -113,7 +113,7 @@ struct Case
     int dout = 1;                       // the outer output's results per word (packer)
     std::vector<uint64_t> words;        // with dout: the words the packer sends
     std::vector<std::pair<int, int>> din;   // per sliced input: its index and its pops a word
-    // copies (D217): the group's levels, per unit its lanes and types (lanes lines), each
+    // copies: the group's levels, per unit its lanes and types (lanes lines), each
     // outer port's beat map (strides..., lane), each outer input's beats and each output's
     // pushes, element by element
     struct Types

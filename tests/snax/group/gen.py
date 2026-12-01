@@ -545,7 +545,7 @@ def cycle_lines(name):
 
 
 def positions(copies, strides, lane, lanes):
-    """Each (copy, lane)'s element of a beat (D217), copies outermost level first, the lane
+    """Each (copy, lane)'s element of a beat, copies outermost level first, the lane
     fastest: l * lane + sum c_i * strides[i]."""
     pos = [0]
     for count, st in zip(copies, strides):
@@ -580,7 +580,7 @@ def copy_lines(copies, types, beats, feeds, results):
 
 
 def copy_cases():
-    """Copies (D217) change no control: each case's cycle lines are its uncopied group's (a
+    """Copies change no control: each case's cycle lines are its uncopied group's (a
     twin's file where there is one), and its data is per copy, routed by the beat maps. The
     inner array (matmul_v4) at 2 x 2 copies of a dot of 4 lanes over a wire, A shared over n and
     B over m; three levels of a SimdLanes add; the outer array (matmul_v3) as a bank Mac copied 4

@@ -53,7 +53,7 @@
 //                                   hold register); never the seed or forked;
 //                                   absent, false
 //                copies             optional: a copied unit's levels' counts,
-//                                   outermost first (D217): one datapath per
+//                                   outermost first: one datapath per
 //                                   copy, all on the rule's enables
 //                                   (snax_group.hpp's SnaxCopies)
 //                beats, out_beat    with copies: per input, and its output,
@@ -207,7 +207,7 @@ private:
         int words;
         std::vector<uint64_t> beat;
         bool seed = false;
-        // with d_in above 1 one slicer per channel, all popping and taking together (D217: a
+        // with d_in above 1 one slicer per channel, all popping and taking together (a
         // copied unit's beat of channels x 64 / d_in bits; one channel without copies)
         std::vector<SnaxSlicer> slicers = std::vector<SnaxSlicer>(1);
         std::vector<uint64_t> words_in;     // the reader's words a slicer take moves
@@ -235,7 +235,7 @@ private:
         uint32_t results = 0;
         uint32_t rate = 1;
         uint32_t pushes = 0;
-        // with d_out above 1 one packer per channel, all pushing and sending together (D217);
+        // with d_out above 1 one packer per channel, all pushing and sending together;
         // one channel without copies
         std::vector<SnaxPacker> packers = std::vector<SnaxPacker>(1);
         std::vector<uint64_t> words_out;    // the words a sending push moves
@@ -864,7 +864,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         b.in_types = {type};
         b.out_type = type;
         // a copied fork's buffer holds the reader's beat as it comes, which its consumer's
-        // map cuts (D217)
+        // map cuts
         b.lanes = o.copied ? (int)o.beat.size() * 64 / type.width : params[e.to].lanes;
         b.depth = e.depth;
         std::string why;

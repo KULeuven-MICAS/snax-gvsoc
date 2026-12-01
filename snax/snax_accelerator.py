@@ -198,7 +198,7 @@ def group_units(accelerator, group) -> tuple:
             'broadcast': [p.broadcast for p in in_ports],
             'hold': [p.hold for p in in_ports], 'rows': u.params.get('rows', 1),
             'carry': any(p.carry for p in in_ports),
-            # a copied unit's levels and beat maps, [] on a link (copy-major there, D217)
+            # a copied unit's levels and beat maps, [] on a link (copy-major there)
             **({'copies': list(u.copies),
                 'beats': [[] if f'{u.name}.{p}' in to else beat(u.ports[p]) for p in ins],
                 'out_beat': [] if f'{u.name}.{out}' in frm else beat(out_port)}
