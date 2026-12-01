@@ -1,0 +1,32 @@
+[
+ {
+  "mark": 1,
+  "kind": "dma_in",
+  "label": "dma load_Y"
+ },
+ {
+  "mark": 2,
+  "kind": "streamer_config",
+  "label": "streamer config rowblur"
+ },
+ {
+  "mark": 3,
+  "kind": "acc_config",
+  "label": "acc config rowblur"
+ },
+ {
+  "mark": 4,
+  "kind": "run",
+  "label": "run rowblur"
+ },
+ {
+  "mark": 5,
+  "kind": "dma_out",
+  "label": "dma store_X"
+ },
+ {
+  "mark": 6,
+  "kind": "check",
+  "label": "check"
+ }
+]

@@ -68,7 +68,7 @@ accelerator.json, what the standard composite
                               BUSY_COUNTER; with several chains a
                               JOBS_<SINK> per chain in place of JOBS, in the
                               order of their sinks), units, links,
-                              fork_links (optional)
+                              fork_links (optional), halos (optional)
     groups[].units[]          Unit: name, brm, datapath (a unit datapath of
                               snax_datapath.hpp's registry: SimdLanes,
                               TreeAccumulate, Mac, SerialAccumulate,
@@ -105,6 +105,13 @@ accelerator.json, what the standard composite
     groups[].fork_links[]     ForkLink: name, to (a forked in port, not its
                               reader's first), depth (>= 1): the fork's beat
                               through a ring buffer of that many beats
+    groups[].halos[]          Halo: name (the container), taps (two or more in
+                              ports of one unit, "<unit>.<port>", in tap
+                              order): one stream, its first tap's (an outer
+                              input, maybe sliced, or a link's to), cut into
+                              the taps by a HaloLink of H = ceil((T - 1) / W)
+                              beats; the later taps are in no inputs and on
+                              no link (gen.halo)
     a CSR                     Csr: name, access (rw, ro), offset (from the
                               accelerator's first CSR), width (its bits, every
                               CSR: START 1, JOBS and JOB_BEATS job_width, STATUS
@@ -127,7 +134,10 @@ they are exactly the ports on no link, group by group, unit by unit in port
 order, a fork's at its reader's place (gen.outer), each link goes from an out port to an in port of its
 group's units with the same dtype and lanes, neither end sliced nor packed nor a
 broadcast, but a held broadcast bank input, the link's one lane, of depth 1 or more
-(gen.link), a fork link goes to a forked port but its reader's first, of depth 1 or more
+(gen.link), a halo's later taps are on no link and no outer port, its taps alike in dtype
+and lanes with no slicer, broadcast or hold on a later one, on one unit of span 1 and no
+bank, its first tap an outer input or a link's (gen.halo), a fork link goes to a forked port
+but its reader's first, of depth 1 or more
 (gen.link), no port is on two links (gen.link_port), a group's links and
 forks connect its units (gen.group), and a fork gives one reader to two or more
 outer inputs of one group's chain heads, alike in dtype, lanes, d_in and
@@ -287,12 +297,6 @@ def halo_held(taps: int, lanes: int) -> int:
     """H, the beats a halo link of taps windows over beats of lanes elements holds:
     ceil((taps - 1) / lanes), 1 at lanes >= 2 with taps 3, 2 at lanes 1."""
     return -(-(taps - 1) // lanes)
-
-
-def halo_outputs(beats: int, taps: int, lanes: int) -> int:
-    """The outputs a job of beats beats gives through a halo link: its first H beats only fill,
-    every later one gives one (beats - H, none for a job shorter than the fill)."""
-    return max(0, beats - halo_held(taps, lanes))
 
 
 # A fold's seed port (snax-forge's brm.SEED): its output's lanes (one on a fold that sums its
@@ -576,6 +580,20 @@ class ForkLink:
 
 
 @dataclass(frozen=True)
+class Halo:
+    """A halo link: ``name`` the container its unit reads, ``taps`` its unit's in
+    ports in tap order ("<unit>.<port>"), the first fed by the stream (a reader or a link),
+    each later one a window shifted by one more element."""
+
+    name: str
+    taps: list
+
+    @property
+    def unit(self) -> str:
+        return self.taps[0].split('.', 1)[0]
+
+
+@dataclass(frozen=True)
 class Group:
     """A group: its own CSRs (START, JOBS or a JOBS_<SINK> per chain, STATUS,
     BUSY_COUNTER), its units and links, and its forks' buffered branches."""
@@ -585,6 +603,7 @@ class Group:
     units: list
     links: list
     fork_links: list = field(default_factory=list)
+    halos: list = field(default_factory=list)
 
     @property
     def window(self) -> list:
@@ -1159,6 +1178,15 @@ def _fork_link(node: _Node) -> ForkLink:
     return ForkLink(name=node.get('name', str), to=node.get('to', str), depth=depth)
 
 
+def _halo(node: _Node) -> Halo:
+    taps = node.get('taps', list)
+    if len(taps) < 2 or not all(isinstance(t, str) and '.' in t for t in taps):
+        raise CfgSlotError(node.file, node.where('taps'),
+            f'gen.halo: {taps!r}; a halo\'s taps are two or more in ports "<unit>.<port>" of '
+            'one unit, in tap order, the first its stream\'s')
+    return Halo(name=node.get('name', str), taps=list(taps))
+
+
 def _group(node: _Node) -> Group:
     links = [_link(k) for k in node.nodes('links')]
     fork_links = [_fork_link(k) for k in node.nodes('fork_links', [])]
@@ -1183,7 +1211,7 @@ def _group(node: _Node) -> Group:
                 raise CfgSlotError(node.file, f'{node.where("units")}[{k}].csrs',
                     f'CARRY: width {c.width}; it counts jobs, as JOBS ({jobs_width} bits)')
     return Group(name=node.get('name', str), csrs=csrs, units=units, links=links,
-                 fork_links=fork_links)
+                 fork_links=fork_links, halos=[_halo(h) for h in node.nodes('halos', [])])
 
 
 def _mover(node: _Node) -> SharedMover:
@@ -1404,6 +1432,8 @@ def _check_links(node: _Node, acc: Accelerator):
             if k.to in linked:
                 fail('groups', f'gen.link_port: group {g.name}\'s fork link {k.name}: port '
                      f'{k.to} is on another link too')
+        for h in g.halos:
+            _check_halo(node, acc, g, h, ports, linked)
         for f in acc.forks:
             mine = [x.split('.')[0] for x in f if x.split('.')[0] in parent]
             for u in mine[1:]:
@@ -1460,6 +1490,41 @@ def _check_links(node: _Node, acc: Accelerator):
                 raise CfgTargetError(node.file, node.where('inputs'),
                     f'gen.span: accelerator {acc.name}: unit {u.name} (span {u.span}) reads '
                     f'{outer_in} from the streamer: a unit with span > 1 reads from a link')
+
+
+def _check_halo(node: _Node, acc: Accelerator, g: Group, h: Halo, ports: dict, linked: set):
+    """A halo: its taps in ports of one unit of g, alike, the later ones taken from
+    the outer ports (added to linked) with no slicer, broadcast or hold, on no link; the unit of
+    span 1 and no bank; its first tap not a broadcast, held, forked or a seed."""
+    what = f"gen.halo: group {g.name}'s halo {h.name}"
+
+    def fail(why):
+        raise CfgSlotError(node.file, node.where('groups'), f'{what}: {why}')
+
+    ends = [ports.get(t) for t in h.taps]
+    if (len(set(h.taps)) != len(h.taps) or len({t.split('.')[0] for t in h.taps}) != 1
+            or any(e is None or e[1] != 'in' for e in ends)):
+        fail(f'taps {h.taps}; a halo cuts one stream into two or more in ports of one unit of '
+             'the group, each once')
+    unit = acc.unit(h.unit)
+    first = ends[0][0]
+    if unit.span != 1 or unit.params.get('rows', 1) > 1:
+        fail(f'{unit.name} has span {unit.span} and {unit.params.get("rows", 1)} rows; a '
+             "halo's taps are wires into a unit of span 1 and no bank")
+    if first.broadcast or first.hold or h.taps[0] == f'{unit.name}.{SEED}' or any(
+            h.taps[0] in f for f in acc.forks):
+        fail(f'{h.taps[0]} is a broadcast, held, a seed or forked; a halo\'s stream gives W '
+             'lanes a beat to its unit alone')
+    for t, (p, _) in zip(h.taps[1:], ends[1:]):
+        if (p.dtype, p.lanes) != (first.dtype, first.lanes):
+            fail(f'{t} is {p.lanes} lanes of {p.dtype}, {h.taps[0]} {first.lanes} of '
+                 f'{first.dtype}; every tap is a window of the same beats')
+        if p.d_in > 1 or p.broadcast or p.hold or t.endswith(f'.{SEED}'):
+            fail(f'{t} has a slicer, a broadcast or a hold, or is a seed; a later tap takes its '
+                 'window from the halo alone (d_in 1, no broadcast or hold)')
+        if t in linked:
+            fail(f'{t} is on a link too; only the first tap may be a link\'s')
+        linked.add(t)
 
 
 def _check_fork(node: _Node, acc: Accelerator, f: list, outer: list):

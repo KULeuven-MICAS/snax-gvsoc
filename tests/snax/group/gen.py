@@ -75,7 +75,7 @@ def packed_words(sent_at, pushes_at, d_out):
 
 def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=lambda c: 1,
           formula_total=None, comment=(), data=None, d_out=1, d_in=(), links=None, forks=(),
-          fork_links=()):
+          fork_links=(), halos=()):
     # A chain: link k joins unit k to unit k + 1's only input; or ``links`` as (from, to,
     # depth) with ``forks`` for a group of several chains, each link into its consumer's next
     # input in line order (a join's, as tb.cpp numbers them)
@@ -93,13 +93,14 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
     depths = list(depths) + [e["depth"] for e in fork_links]
     m = GroupRule([dict(name=u[0], datapath=u[1], L=u[2], ii=1, span=u[3], inputs=u[4],
                         seed=len(u) > 5 and u[5], **(u[6] if len(u) > 6 else {}))
-                   for u in units], links, forks=forks, fork_links=fork_links)  # fmt: skip
+                   for u in units], links, forks=forks, fork_links=fork_links,
+                  halos=halos)  # fmt: skip
     several = len(m.outputs) > 1
     sliced = [(i, d) for i, d in enumerate(d_in) if d > 1]
     if sliced:  # a sliced input's reader has ceil(pops / d_in) words, then no more
         fired = m.firings_per_run(jobs, ts)
         port = [(k, len(u) > 5 and u[5] and j == u[4] - 1)
-                for k, u in enumerate(units) for j in range(u[4])]
+                for k, u in enumerate(units) for j in range(u[4])]  # a halo's source: N pops
         pops = [fired[port[i][0]] // (ts[port[i][0]] if port[i][1] else 1) for i, _ in sliced]
         words = [-(-n // d) for n, (_, d) in zip(pops, sliced)]
         given = valid
@@ -137,6 +138,9 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
         lines.append("fork " + " ".join(f"{u}.{j}" for u, j in f))
     for e in fork_links:
         lines.append(f"forkbuf {e['fork']} {e['to']} depth {e['depth']}")
+    for h in halos:
+        src = "link" if h["input"] == "link" else f"input {h['input']}"
+        lines.append(f"halo {h['to']} {src} held {h['held']}")
     if several:
         lines.append("outputs " + " ".join(units[k][0] for k in m.outputs))
     lines.append("jobs " + (" ".join(map(str, jobs)) if several else str(jobs)))
@@ -173,6 +177,7 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
     lines += ["", f"# {' '.join(names)} {readies} | "
               + " | ".join(f"{u[0]} fire give" for u in units)
               + (" | " + " ".join(f"occ{k}" for k, d in enumerate(depths) if d) if any(depths) else "")
+              + (" | " + " ".join(f"load{x}" for x in range(len(halos))) if halos else "")
               + (" | " + " ".join(f"took{i}" for i, _ in sliced) if sliced else "")
               + (" | sent" if d_out > 1 else "") + " | busy", "cycles"]
     for c, (v, r, out, occ, busy, cls, note) in enumerate(rows):
@@ -180,6 +185,8 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
         cols = " ".join(map(str, v)) + f" {rs} | " + " | ".join(f"{f} {g}" for f, g in out)
         if any(depths):
             cols += " | " + " ".join(str(occ[k]) for k, d in enumerate(depths) if d)
+        if halos:
+            cols += " | " + " ".join(map(str, m.loads[c]))
         if sliced:
             cols += " | " + " ".join(map(str, m.took[c]))
         if d_out > 1:
@@ -485,6 +492,51 @@ def seeded_bank_cases():
                    "its fork; x2's rows come on the job's last 2 firings"])
 
 
+def halo_cases():
+    """A halo: one stream cut into a unit's window taps by a halo link of H beats, which
+    loads N + H times a run: H fill loads (the unit does not fire), then one load and one firing
+    per source beat, then H flush loads of zeros (a firing each, the source not popped). The
+    row blur alone (SimdLanes, L 0, T 1, its first tap the one outer input) at H = 1 (W >= 2)
+    and H = 2 (W = 1), with a reader gap and through a slicer; gray -> a buffer or a wire ->
+    the row blur, its halo fed by the link; and the writer not ready."""
+    blur = [("blur", "SimdLanes", 0, 1, 1)]
+    for held in (1, 2):
+        write(f"halo_in_h{held}", f"the row blur alone, N = 6, its halo on its reader at H = "
+              f"{held}", blur, [], 6, [1], valid=lambda c: (1,),
+              halos=[{"to": "blur", "input": 0, "held": held}],
+              comment=[f"{held} fill load(s), 6 - {held} loads and firings, {held} flush "
+                       "load(s): N + H loads, N firings, the run H cycles longer than N"])
+    write("halo_in_h2_gap", "the row blur alone, N = 6, H = 2, the reader without a beat in "
+          "cycles 2 and 5 to 6", blur, [], 6, [1],
+          valid=lambda c: (0,) if c in (2, 5, 6) else (1,),
+          halos=[{"to": "blur", "input": 0, "held": 2}],
+          comment=["a fill load and a steady firing each wait for the source (stall_in); the "
+                   "flush needs no source"])
+    write("halo_in_backpressure", "the row blur alone, N = 6, H = 1, the writer not ready in "
+          "cycles 1 to 2 and 5 to 6", blur, [], 6, [1], valid=lambda c: (1,),
+          ready=lambda c: 0 if c in (1, 2, 5, 6) else 1,
+          halos=[{"to": "blur", "input": 0, "held": 1}],
+          comment=["a fill load needs no room, so the first load goes ahead (busy); a firing's "
+                   "load waits with it (stall_out), the source not popped"])
+    write("halo_slice_d4", "the row blur alone, N = 6, H = 2, its halo's source sliced 4 (16-bit "
+          "lanes, W = 1)", blur, [], 6, [1], valid=lambda c: (1,),
+          d_in=(4,), halos=[{"to": "blur", "input": 0, "held": 2}],
+          comment=["the slicer pops on the halo's source pops: the fill's and the steady "
+                   "firings', none in the flush"])
+    gray = ("gray", "SimdLanes", 0, 1, 1)
+    for depth, what in ((1, "a buffer of depth 1"), (0, "a wire")):
+        write(f"halo_link_d{depth}", f"gray -> {what} -> the row blur, N = 6, the halo on the "
+              "link at H = 1", [gray, ("blur", "SimdLanes", 0, 1, 0)], [depth], 6, [1, 1],
+              valid=lambda c: (1,), halos=[{"to": "blur", "input": "link", "held": 1}],
+              comment=["gray fires N times: the halo's load pops the link (its fill too), the "
+                       "flush does not"])
+    write("halo_link_d0_backpressure", "gray -> a wire -> the row blur, N = 6, H = 2, the writer "
+          "not ready in cycles 4 to 5", [gray, ("blur", "SimdLanes", 0, 1, 0)], [0], 6, [1, 1],
+          valid=lambda c: (1,), ready=lambda c: 0 if c in (4, 5) else 1,
+          halos=[{"to": "blur", "input": "link", "held": 2}],
+          comment=["the blur holds (stall_out): no load, so gray holds its result on the wire"])
+
+
 def main():
     table = {}
     for v, (units, depth, fold) in VARIANTS.items():
@@ -524,6 +576,7 @@ def main():
     fork_cases()
     join_cases()
     bank_cases()
+    halo_cases()
     print("T, J | " + " | ".join(f"dot {v}" for v in VARIANTS))
     for t in (2, 4):
         for j in (1, 2):

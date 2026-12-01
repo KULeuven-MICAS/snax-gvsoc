@@ -48,6 +48,10 @@ class SnaxGroup(gvsoc.systree.Component):
         its reader's), to and to_input (the consumer, after the fork's units,
         and its input, one left "") and depth (>= 1): the fork's beat
         through a ring of that many beats.
+    halos : list[dict]
+        Optional, the halo links, each to (the unit), taps (its inputs in tap
+        order, indices: the first its stream's, an outer port or a link's; the others left "")
+        and held (H, the beats its HaloLink holds).
     csr_base : int
         Number of its group's first CSR, for the trace.
 
@@ -68,7 +72,7 @@ class SnaxGroup(gvsoc.systree.Component):
     SOURCES = ['snax_group.cpp']
 
     def __init__(self, parent: gvsoc.systree.Component, name: str, units: list, links: list,
-            csr_base: int = 0, fork_links: list = ()):
+            csr_base: int = 0, fork_links: list = (), halos: list = ()):
         super().__init__(parent, name)
 
         self.add_sources(self.SOURCES)
@@ -79,6 +83,7 @@ class SnaxGroup(gvsoc.systree.Component):
             'csr_base': csr_base,
             # written only when there is one, so every other group's properties stay as they were
             **({'fork_links': [dict(x) for x in fork_links]} if fork_links else {}),
+            **({'halos': [dict(x) for x in halos]} if halos else {}),
         })
 
     def i_CTRL(self) -> gvsoc.systree.SlaveItf:

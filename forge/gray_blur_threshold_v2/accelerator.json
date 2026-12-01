@@ -1,0 +1,104 @@
+{
+ "design_point": "out/design/gray_blur_threshold_v2/design_point.json",
+ "tag": "snax_forge_gray_blur_threshold_v2",
+ "accelerators": [
+  {
+   "name": "rows",
+   "inputs": ["gray.a", "gray.b", "gray.c"],
+   "outputs": ["rowblur.out"],
+   "groups": [
+    {
+     "name": "rows",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 0, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 1, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 2, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 3, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "gray",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "b": {"port": "b", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "c": {"port": "c", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "out": {"port": "out", "dir": "out", "dtype": "uint8", "lanes": 8}
+       },
+       "opType": "uint16",
+       "params": {"op": "axpbypcz", "k1": 77, "k2": 150, "k3": 29, "d": 256},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      },
+      {
+       "name": "rowblur",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "b": {"port": "b", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "c": {"port": "c", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "out": {"port": "out", "dir": "out", "dtype": "uint8", "lanes": 8}
+       },
+       "opType": "uint16",
+       "params": {"op": "axpbypcz", "k2": 2, "d": 4},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      }
+     ],
+     "links": [{"name": "y", "from": "gray.out", "to": "rowblur.a", "depth": 1}],
+     "halos": [{"name": "y", "taps": ["rowblur.a", "rowblur.b", "rowblur.c"]}]
+    }
+   ]
+  },
+  {
+   "name": "cols",
+   "inputs": ["colblur.a", "colblur.b", "colblur.c"],
+   "outputs": ["threshold.out"],
+   "groups": [
+    {
+     "name": "cols",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 4, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 5, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 7, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 8, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "colblur",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "b": {"port": "b", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "c": {"port": "c", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "out": {"port": "out", "dir": "out", "dtype": "uint8", "lanes": 8}
+       },
+       "opType": "uint16",
+       "params": {"op": "axpbypcz", "k2": 2, "d": 4},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      },
+      {
+       "name": "threshold",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "uint8", "lanes": 8},
+        "out": {"port": "out", "dir": "out", "dtype": "uint8", "lanes": 8}
+       },
+       "opType": "int16",
+       "params": {"op": "threshold", "hi": 255},
+       "scalars": {"k": "int16"},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": [{"name": "K", "access": "rw", "offset": 6, "width": 16, "pin": "k"}]
+      }
+     ],
+     "links": [{"name": "v", "from": "colblur.out", "to": "threshold.a", "depth": 1}]
+    }
+   ]
+  }
+ ]
+}

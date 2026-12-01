@@ -1,0 +1,36 @@
+# the row blur at W = 1 (H = 2) through a slicer of 8 pops a word: 2 rows of 6 pixels, each padded to 8
+# the slicer pops on the halo's pops (the fill's and the firings', none in the flush) and takes the next word on its last pop
+# JOBS 16 (the source's beats), H = 2: E - s = 19
+
+csrs START JOBS
+inputs 1
+halo 3 1
+din 8
+words 16 1
+data 255 228 34 121 243 189 6 131 102 168 82 193 187 150 81 243
+outs 186 104 129 199 156 83 92 125 130 131 163 179 142 138 141 60
+cycles
+# src out  access  result  status
+0 1  w 1 16  0  0    # 0: JOBS 16
+0 1  w 0 1  1  0    # 1: start accepted; busy from 2
+1 1  -  -  1    # 2: input 0 takes a word
+1 1  -  -  1    # 3: blur's halo fills
+1 1  -  -  1    # 4: blur's halo fills
+1 1  -  -  1    # 5: blur's halo loads; blur pushes; blur fires 0 (gives)
+1 1  -  -  1    # 6: blur's halo loads; blur pushes; blur fires 1 (gives)
+1 1  -  -  1    # 7: blur's halo loads; blur pushes; blur fires 2 (gives)
+1 1  -  -  1    # 8: blur's halo loads; blur pushes; blur fires 3 (gives)
+1 1  -  -  1    # 9: blur's halo loads; blur pushes; blur fires 4 (gives)
+1 1  -  -  1    # 10: input 0 takes a word; blur's halo loads; blur pushes; blur fires 5 (gives)
+0 1  -  -  1    # 11: blur's halo loads; blur pushes; blur fires 6 (gives)
+0 1  -  -  1    # 12: blur's halo loads; blur pushes; blur fires 7 (gives)
+0 1  -  -  1    # 13: blur's halo loads; blur pushes; blur fires 8 (gives)
+0 1  -  -  1    # 14: blur's halo loads; blur pushes; blur fires 9 (gives)
+0 1  -  -  1    # 15: blur's halo loads; blur pushes; blur fires 10 (gives)
+0 1  -  -  1    # 16: blur's halo loads; blur pushes; blur fires 11 (gives)
+0 1  -  -  1    # 17: blur's halo loads; blur pushes; blur fires 12 (gives)
+0 1  -  -  1    # 18: blur's halo loads; blur pushes; blur fires 13 (gives)
+0 1  -  -  1    # 19: blur's halo flushes; blur pushes; blur fires 14 (gives)
+0 1  -  -  1    # 20: blur's halo flushes; blur pushes; blur fires 15 (gives)
+0 1  r 2  2  2    # 21: STATUS: done
+0 1  r 3  19  2    # 22: BUSY_COUNTER: N + H + the slicer's first take

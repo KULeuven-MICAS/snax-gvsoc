@@ -8,7 +8,11 @@
 // expected result, and the expected STATUS. The tb steps snax_shell.hpp's rule
 // with snax_group.hpp's (a group of one unit), wired as GVSoC wires them: the shell's accepted start
 // (but the empty run) starts the unit with JOBS and JOB_BEATS, and the unit's
-// busy feeds the shell.
+// busy feeds the shell. A case with a halo line is the row blur's group:
+// a SimdLanes axpbypcz unit of W uint8 lanes whose one outer input
+// feeds a HaloLink of T taps, through a slicer with din; the tb runs the
+// rule's halo and the datapaths (snax_group.hpp's SnaxGroupDatapaths) on the
+// case's data and checks each pushed beat against its outs.
 //
 //   tb CASE...
 //
@@ -22,6 +26,7 @@
 #include <vector>
 
 #include "snax_shell.hpp"
+#include "snax_datapath.hpp"
 #include "snax_group.hpp"
 #include "../tb_common.hpp"
 
@@ -49,6 +54,11 @@ struct Case
     int inputs = 2;
     int job_width = 32;         // JOBS and JOB_BEATS (START is 1)
     int busy_counter_width = 32;     // BUSY_COUNTER
+    int halo_taps = 0;          // with a halo: the row blur's taps T and lanes W
+    int halo_lanes = 0;
+    int din = 1;                // the halo's source through a slicer of din pops a word
+    std::vector<int64_t> data;  // the source's elements in stream order
+    std::vector<int64_t> outs;  // each pushed beat's W elements in order
     std::vector<CycleLine> cycles;
 };
 
@@ -195,6 +205,26 @@ static bool parse(const std::string &path, Case &c)
         {
             ok = (bool)(ss >> c.busy_counter_width) && c.busy_counter_width >= 1 && c.busy_counter_width <= 32;
         }
+        else if (key == "halo")
+        {
+            ok = (bool)(ss >> c.halo_taps >> c.halo_lanes) && c.halo_taps >= 2 &&
+                (c.halo_lanes == 1 || c.halo_lanes == 2 || c.halo_lanes == 4 ||
+                 c.halo_lanes % 8 == 0);
+        }
+        else if (key == "din")
+        {
+            ok = (bool)(ss >> c.din) && (c.din == 2 || c.din == 4 || c.din == 8);
+        }
+        else if (key == "data" || key == "outs")
+        {
+            std::string token;
+            int64_t v;
+            while (ss >> token)
+            {
+                ok = ok && number(token, v) && v >= 0 && v <= 255;
+                (key == "data" ? c.data : c.outs).push_back(v);
+            }
+        }
         else if (key == "cycles") { in_cycles = true; }
         else { ok = false; }
         if (!ok)
@@ -213,7 +243,53 @@ static int run(const Case &c)
     SnaxGroupRule::UnitCfg cfg;
     cfg.latency = c.latency;
     cfg.ii = c.ii;
-    unit.configure({cfg}, {});
+    const SnaxType u8 = {8, false}, u16 = {16, false};
+    const int w = c.halo_lanes;
+    SnaxGroupDatapaths data;
+    if (c.halo_taps)
+    {
+        // the row blur (snax-forge's blur_rows_v1): (a + 2 b + c) >> 2 at uint16 into uint8
+        SnaxGroupRule::Halo h;
+        h.to = 0;
+        h.input = 0;
+        h.held = (c.halo_taps - 1 + w - 1) / w;
+        for (int t = 0; t < c.halo_taps; t++)
+        {
+            h.taps.push_back(t);
+        }
+        std::string why = unit.configure({cfg}, {}, {}, {}, {}, {h});
+        SnaxDatapathParams p;
+        p.in_types.assign(c.halo_taps, u8);
+        p.op_type = u16;
+        p.out_type = u8;
+        p.lanes = w;
+        p.op = SNAX_OP_AXPBYPCZ;
+        p.has_k2 = true;
+        p.k2 = 2;
+        p.has_d = true;
+        p.d = 4;
+        data.units.push_back(snax_datapath_new("SimdLanes", p, &why));
+        SnaxDatapathParams hp;
+        hp.taps = c.halo_taps;
+        hp.lanes = w;
+        hp.in_types = {u8};
+        hp.op_type = hp.out_type = u8;
+        data.halo_links.push_back(snax_datapath_new("HaloLink", hp, &why));
+        if (!data.units[0] || !data.halo_links[0])
+        {
+            printf("%s: %s\n", c.name.c_str(), why.c_str());
+            return 1;
+        }
+        data.buffers.resize(0);
+        data.wire(unit);
+    }
+    else
+    {
+        unit.configure({cfg}, {});
+    }
+    SnaxSlicer slicer;
+    slicer.d_in = c.din;
+    size_t popped = 0, taken = 0, pushed = 0;    // source beats popped, words taken, beats out
     SnaxShellRule shell;
     std::vector<int> job_beats, scalars;
     for (size_t i = 2; i < c.csrs.size(); i++)
@@ -278,6 +354,7 @@ static int run(const Case &c)
                 start_unit(cycle, l);
             }
             answered = cycle;
+            slicer.clear();
         }
 
         if (pending != nullptr && answered != -1 && answered < cycle)
@@ -319,6 +396,7 @@ static int run(const Case &c)
                 if (w.start && !w.empty)
                 {
                     start_unit(cycle, l);
+                    slicer.clear();
                 }
             }
         }
@@ -347,7 +425,68 @@ static int run(const Case &c)
             {
                 inputs = inputs && v;
             }
-            SnaxGroupRule::Step step = unit.step(cycle, {inputs}, {l.ready != 0});
+            SnaxGroupRule::Step step;
+            if (c.halo_taps)
+            {
+                // NB (D211): the source's valid apart; a sliced one's is the slicer's word
+                bool there = c.din > 1 ? slicer.full : (bool)l.valid[0];
+                step = unit.step(cycle, {true}, {true}, {true}, {there}, {l.ready != 0});
+                std::vector<uint64_t> beat(snax_words(w, u8), 0);
+                const uint64_t mask = c.din > 1 ? ((uint64_t)1 << (64 / c.din)) - 1 : 0;
+                if (c.din > 1)
+                {
+                    beat[0] = slicer.word >> (slicer.count * (64 / c.din)) & mask;
+                }
+                else
+                {
+                    for (int lane = 0; lane < w; lane++)
+                    {
+                        size_t e = popped * w + lane;
+                        snax_lane_set(beat.data(), 8, lane, e < c.data.size() ? c.data[e] : 0);
+                    }
+                }
+                const std::vector<uint64_t> &out = data.cycle(step, {{beat.data()}});
+                bool pop = step.halos[0].pop;
+                if (c.din > 1)
+                {
+                    bool open = slicer.open(pop);
+                    if (pop)
+                    {
+                        slicer.pop();
+                    }
+                    if (open && l.valid[0])
+                    {
+                        uint64_t word = 0;
+                        for (int b = 0; b < 8; b++)
+                        {
+                            size_t e = taken * 8 + b;
+                            word |= (uint64_t)(e < c.data.size() ? c.data[e] : 0) << (8 * b);
+                        }
+                        slicer.take(word);
+                        taken++;
+                    }
+                }
+                popped += pop;
+                if (step.units[0].push)
+                {
+                    for (int lane = 0; lane < w; lane++)
+                    {
+                        size_t e = pushed * w + lane;
+                        int64_t got = snax_lane_get(out.data(), 8, lane);
+                        if (e >= c.outs.size() || got != c.outs[e])
+                        {
+                            fail(cycle, l, "out element " + std::to_string(e) + " is " +
+                                std::to_string(got) + ", expected " + (e < c.outs.size() ?
+                                std::to_string(c.outs[e]) : std::string("none")));
+                        }
+                    }
+                    pushed++;
+                }
+            }
+            else
+            {
+                step = unit.step(cycle, {inputs}, {l.ready != 0});
+            }
             if (step.end)
             {
                 shell.busy(cycle, false);
@@ -360,6 +499,11 @@ static int run(const Case &c)
             fail(cycle, l, "STATUS " + std::to_string(status) + ", expected " +
                 std::to_string(l.status));
         }
+    }
+    if (c.halo_taps && pushed * w != c.outs.size())
+    {
+        printf("%s: %zu elements pushed, %zu outs\n", c.name.c_str(), pushed * w, c.outs.size());
+        errors++;
     }
     if (!c.words.empty() && started != c.words.size())
     {

@@ -1,0 +1,35 @@
+{
+ "design": "gray_blur_threshold_v2",
+ "design_point": "out/design/gray_blur_threshold_v2/design_point.json",
+ "symbols": {"COLS": 16, "ROWS": 16},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_gray_blur_threshold_v2_streamer_rows.hjson", "snax_forge_gray_blur_threshold_v2_streamer_cols.hjson", "accelerator.json", "include/streamer_rows_csr_addr_map.h", "include/rows_csr.h", "include/streamer_cols_csr_addr_map.h", "include/cols_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0",
+ "csrs": {
+  "streamers": [
+   {"name": "rows", "first": 960, "last": 998, "trace": "snax_acc0/streamer_rows"},
+   {"name": "cols", "first": 1003, "last": 1041, "trace": "snax_acc0/streamer_cols"}
+  ],
+  "accelerator": {
+   "ROWS_RW_START": 999,
+   "ROWS_RW_JOBS": 1000,
+   "ROWS_RO_STATUS": 1001,
+   "ROWS_RO_BUSY_COUNTER": 1002,
+   "COLS_RW_START": 1042,
+   "COLS_RW_JOBS": 1043,
+   "COLS_RW_THRESHOLD_K": 1044,
+   "COLS_RO_STATUS": 1045,
+   "COLS_RO_BUSY_COUNTER": 1046
+  }
+ },
+ "tasks": [
+  {"name": "mult_2_rows", "beats": 32, "csrs": {"JOBS": 32}, "trace": "snax_acc0/group_rows"},
+  {
+   "name": "convert_to_uint16_8_cols",
+   "beats": 28,
+   "csrs": {"JOBS": 28},
+   "trace": "snax_acc0/group_cols"
+  }
+ ]
+}

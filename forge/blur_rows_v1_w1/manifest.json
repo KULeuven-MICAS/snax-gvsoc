@@ -1,0 +1,21 @@
+{
+ "design": "blur_rows_v1",
+ "design_point": "out/design/blur_rows_v1_w1/design_point.json",
+ "symbols": {"COLS": 16, "ROWS": 16},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_blur_rows_v1_streamer_rowblur.hjson", "accelerator.json", "include/streamer_rowblur_csr_addr_map.h", "include/rowblur_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0/unit",
+ "csrs": {
+  "streamers": [
+   {"name": "rowblur", "first": 960, "last": 980, "trace": "snax_acc0/streamer_rowblur"}
+  ],
+  "accelerator": {
+   "ROWBLUR_RW_START": 981,
+   "ROWBLUR_RW_JOBS": 982,
+   "ROWBLUR_RO_STATUS": 983,
+   "ROWBLUR_RO_BUSY_COUNTER": 984
+  }
+ },
+ "tasks": [{"name": "convert_to_uint16_2_rowblur", "beats": 256, "csrs": {"JOBS": 256}}]
+}

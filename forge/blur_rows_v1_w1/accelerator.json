@@ -1,0 +1,41 @@
+{
+ "design_point": "out/design/blur_rows_v1_w1/design_point.json",
+ "tag": "snax_forge_blur_rows_v1",
+ "accelerators": [
+  {
+   "name": "rowblur",
+   "inputs": ["rowblur.a"],
+   "outputs": ["rowblur.out"],
+   "groups": [
+    {
+     "name": "rowblur",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 0, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 1, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 2, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 3, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "rowblur",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "uint8", "lanes": 1, "d_in": 8},
+        "b": {"port": "b", "dir": "in", "dtype": "uint8", "lanes": 1},
+        "c": {"port": "c", "dir": "in", "dtype": "uint8", "lanes": 1},
+        "out": {"port": "out", "dir": "out", "dtype": "uint8", "lanes": 1, "d_out": 8}
+       },
+       "opType": "uint16",
+       "params": {"op": "axpbypcz", "k2": 2, "d": 4},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      }
+     ],
+     "links": [],
+     "halos": [{"name": "Y", "taps": ["rowblur.a", "rowblur.b", "rowblur.c"]}]
+    }
+   ]
+  }
+ ]
+}

@@ -8,8 +8,8 @@
 snax_group.hpp's SnaxGroupRule, with no GVSoC import, so tests/snax/group/gen.py writes the
 group cases from it and snax-forge can import it from the submodule.
 
-    GroupRule(units, links, output=None, forks=(), fork_links=()).run(jobs, job_beats, valid,
-        ready, cycles) -> (rows, end)
+    GroupRule(units, links, output=None, forks=(), fork_links=(), halos=()).run(jobs, job_beats,
+        valid, ready, cycles) -> (rows, end)
 
 A unit is a dict: ``name``, ``L`` (latency), ``ii``, ``span`` (the cycles it reads one beat in
 place), ``inputs`` (its count of outer inputs, from the streamer) and ``seed`` (optional, false
@@ -85,6 +85,16 @@ between its reader and the unit: the rule sees its held word (``full``), not the
 valid; a firing (a seed's take) pops a slice, the d_in-th clears ``full``; it takes the
 reader's word when empty or on that last pop, only in busy cycles, so the word shows the
 cycle after. ``took`` lists, per cycle, whether each sliced input took a word.
+
+A halo, ``halos``: ``{"to", "input", "held"}``, unit ``to``'s window taps fed by
+one stream, its first tap's: ``input`` the unit's outer input j (its reader's, or its slicer's)
+or ``"link"`` (its in-edge), and H = ``held``, the beats the halo link holds. The link loads
+N + H times a run, N the unit's firings: load i pops the source when i < N (else it loads a
+zero, the flush) and fires the unit when i >= H (else it only fills). A fill load needs the
+source's beat (none in the flush) and no room; a firing load is the unit's firing, which needs
+the source's beat only while i < N. A link source's beat is popped by the load, not the
+firing, so a wire's producer gives when the halo loads. ``loads`` lists, per cycle, whether
+each halo loaded. The unit is of span 1, no bank, and the source not its seed nor forked.
 """
 
 
@@ -96,7 +106,7 @@ class GroupRule:
     """The control rule over edges: per unit its firings (its job_beats_counter their remainder
     mod T), its L-deep pipeline, its II gap and lane counter; per buffer its occupancy."""
 
-    def __init__(self, units, links, output=None, forks=(), fork_links=()):
+    def __init__(self, units, links, output=None, forks=(), fork_links=(), halos=()):
         self.units = units
         index = {u["name"]: k for k, u in enumerate(units)}
         if len(index) != len(units):
@@ -145,6 +155,8 @@ class GroupRule:
         self._check_forks()
         self._check_fork_links()
         self._check_banks()
+        self.halos = [dict(h, dst=index.get(h["to"])) for h in halos]
+        self._check_halos()
         if len(sinks) > 1:
             joined = list(range(len(sinks)))
 
@@ -243,6 +255,35 @@ class GroupRule:
                     raise GroupError(f"unit {u['name']}: input {j} held is not an outer input "
                                      "of its own (not its seed, not forked)")
 
+    def _check_halos(self):
+        """Each halo: on a unit of span 1 and no bank, at most one a unit, H >= 1, its source an
+        outer input of its own (not its seed, not forked) or its one in-edge (not held)."""
+        forked = {x for f in self.forks for x in f}
+        seen = set()
+        for h in self.halos:
+            k, what = h["dst"], f"halo on {h['to']}"
+            if k is None:
+                raise GroupError(f"{what}: no unit {h['to']}")
+            u = self.units[k]
+            if k in seen:
+                raise GroupError(f"{what}: a second halo; a unit takes one")
+            seen.add(k)
+            if not isinstance(h["held"], int) or h["held"] < 1:
+                raise GroupError(f"{what}: held {h['held']!r}; a halo link holds 1 beat or more")
+            if u["span"] != 1 or u.get("rows", 1) > 1:
+                raise GroupError(f"{what}: span {u['span']}, rows {u.get('rows', 1)}; a halo's "
+                                 "taps are wires read in its load's cycle, into a unit of span 1 "
+                                 "and no bank")
+            j = h["input"]
+            if j == "link":
+                if not self.ins[k] or self.links[self.ins[k][0]].get("hold"):
+                    raise GroupError(f"{what}: fed by a link, but {u['name']} has no in-edge, "
+                                     "or a held one")
+            elif (not isinstance(j, int) or not 0 <= j < u["inputs"] - (1 if u.get("seed") else 0)
+                  or (k, j) in forked):  # fmt: skip
+                raise GroupError(f"{what}: input {j!r} is not an outer input of its own (not its "
+                                 "seed, not forked), nor 'link'")
+
     def _topological(self):
         """The units in a topological order, each before its consumers (index order among
         those ready)."""
@@ -294,7 +335,8 @@ class GroupRule:
         input's its reader's. ``d_in`` the outer inputs' pops per word in that order (missing:
         1). Rows of (valids, ready, per unit (fire, give), per link its occupancy, busy,
         class, notes) and the run's last cycle E (None when it does not end); ``sent`` per
-        cycle per output whether a word went to its writer, ``took`` per sliced input."""
+        cycle per output whether a word went to its writer, ``took`` per sliced input, ``loads``
+        per halo."""
         n, links, outs = len(self.units), self.links, self.outputs
         jobs_o = self._per_output(jobs, "jobs")
         d_out = (self._per_output(d_out, "d_out") if isinstance(d_out, (list, tuple))
@@ -305,6 +347,7 @@ class GroupRule:
         last = [None] * n
         occ = [0] * len(links)
         focc = [0] * len(self.fork_links)
+        hl = [0] * len(self.halos)  # each halo's loads this run
         rows, end = [], None
         empty = 0 in jobs_o or 0 in job_beats
         for k, u in enumerate(self.units):
@@ -321,10 +364,15 @@ class GroupRule:
             for j, i in enumerate(self.place[k]):
                 if port[i] is None:
                     port[i] = (k, "seed" if u.get("seed") and j == u["inputs"] - 1 else
-                               "hold" if j in u.get("hold", ()) else None)  # fmt: skip
+                               "hold" if j in u.get("hold", ()) else
+                               "halo" if any(h["dst"] == k and h["input"] == j
+                                             for h in self.halos) else None)  # fmt: skip
         sliced = {i: d for i, d in enumerate(d_in) if d > 1}
         full, count = dict.fromkeys(sliced, False), dict.fromkeys(sliced, 0)
-        self.took = []
+        self.took, self.loads = [], []
+        # per halo its unit, its source's place in valid(c) (None: its in-edge), its N and H
+        halo = [(h["dst"], None if h["input"] == "link" else self.place[h["dst"]][h["input"]],
+                 firings_per_run[h["dst"]], h["held"]) for h in self.halos]
         for c in range(cycles):
             v, r = valid(c), ready(c)
             r_o = self._per_output(r, "ready")
@@ -333,13 +381,20 @@ class GroupRule:
                 rows.append((v, r, [(0, 0)] * n, list(occ) + list(focc), 0, "-", "idle"))
                 self.sent.append([0] * len(outs))
                 self.took.append([0] * len(sliced))
+                self.loads.append([0] * len(self.halos))
                 continue
             sending = [slice_[o] == d_out[o] - 1 or pushes[o] + 1 == results[o]
                        for o in range(len(outs))]
             seen = [int(full[i]) if i in sliced else x for i, x in enumerate(v)]
             ins, seeds = [], []
+            # NB (D211): a halo's source is needed by its unit's firing only while the source
+            # has beats left (load i < N); in the flush the halo loads zeros
+            src = {}
+            for (k, at, nk, _), i in zip(halo, hl):
+                if at is not None:
+                    src[k] = (at, bool(seen[at]) or i >= nk)
             for k, (u, places) in enumerate(zip(self.units, self.place)):
-                mine = [seen[i] for i in places]
+                mine = [(src[k][1] if k in src and i == src[k][0] else seen[i]) for i in places]
                 seeds.append(mine.pop() if u.get("seed") else 1)
                 taking = fired[k] % u.get("rows", 1) == 0  # NB (D190): a held input's beat
                 ins.append(all(x for j, x in enumerate(mine)
@@ -352,7 +407,7 @@ class GroupRule:
             blocked = set()
             while True:
                 step = self._decide(c, ins, blocked, fired, lane, slots, last, occ,
-                                    firings_per_run, job_beats, r_o, sending, focc)
+                                    firings_per_run, job_beats, r_o, sending, focc, seen, hl)
                 held = {k for f in self.forks if not all(step["fire"][k] for k, _ in f)
                         for k, _ in f if step["fire"][k]}
                 # a fork with a buffered branch takes a beat only when the buffer has room
@@ -382,12 +437,23 @@ class GroupRule:
                     pushes[o] += 1
                     slice_[o] = 0 if sending[o] else slice_[o] + 1
             fires, seeded, takes = step["fire"], step["seeded"], step["takes"]
+            pops = {}  # per halo's unit: its source popped
+            for x, (k, _, nk, held) in enumerate(halo):
+                load = step["fills"][x] or fires[k]
+                pops[k] = load and hl[x] < nk
+                if load:
+                    notes.append(f"{self.units[k]['name']}'s halo "
+                                 + ("fills" if hl[x] < held else "loads" if hl[x] < nk
+                                    else "flushes"))
+                hl[x] += load
+            self.loads.append([int(step["fills"][x] or fires[k]) for x, (k, *_) in enumerate(halo)])
             # NB (D180): a slicer pops on its unit's firing (a seed's on its take); it takes the
             # reader's word when empty or on its last pop, so the word shows the next cycle
             took = []
             for i, d in sliced.items():
                 k, kind = port[i]
-                pop = {"seed": seeded, "hold": takes}.get(kind, fires)[k]
+                pop = (pops[k] if kind == "halo" else
+                       {"seed": seeded, "hold": takes}.get(kind, fires)[k])
                 last_pop = pop and count[i] == d - 1
                 take = bool(v[i]) and (not full[i] or last_pop)
                 if last_pop:
@@ -401,7 +467,8 @@ class GroupRule:
             self.took.append(took)
             for i, e in enumerate(links):
                 if e["depth"]:
-                    taken = step["takes"][e["dst"]] if e.get("hold") else out[e["dst"]][0]
+                    taken = (step["takes"][e["dst"]] if e.get("hold") else
+                             pops[e["dst"]] if self._halo_edge(i) else out[e["dst"]][0])
                     occ[i] += out[e["src"]][1] - int(taken)
             for i, e in enumerate(self.fork_links):
                 head = self.forks[e["fork"]][0][0]
@@ -409,7 +476,8 @@ class GroupRule:
             cls = ("stall_out" if any(step["frozen"][k] for k in outs) else
                    "busy" if step["busy"] else "stall_in" if step["waits"] else "flush")
             done = (all(fired[k] == firings_per_run[k] and not any(slots[k]) for k in range(n))
-                    and not any(occ) and not any(focc))
+                    and not any(occ) and not any(focc)
+                    and all(i == nk + held for i, (_, _, nk, held) in zip(hl, halo)))
             if done:
                 end = c
             self.sent.append([int(out[k][1] and sending[o]) for o, k in enumerate(outs)])
@@ -417,41 +485,71 @@ class GroupRule:
                          "; ".join(reversed(notes)) or cls))
         return rows, end
 
+    def _halo_edge(self, i):
+        """Whether link i feeds a halo's first tap."""
+        return any(h["input"] == "link" and self.ins[h["dst"]] == [i] for h in self.halos)
+
     def _decide(self, c, ins, blocked, fired, lane, slots, last, occ, firings_per_run,
-                job_beats, ready, sending, focc=()):
+                job_beats, ready, sending, focc=(), seen=(), hl=()):
         """One cycle's choices, changing no state: the forward pass (what each unit offers)
         and the backward pass (room, frozen, fire, push, read), the units in ``blocked`` not
-        firing."""
+        firing; per halo whether it fills (a load with no firing)."""
         n, links, outs = len(self.units), self.links, self.outputs
         avail, wants, wfire, gives, head, offer = ([None] * n for _ in range(6))
+        # NB (D211): per halo's unit, whether it fills (load < H) and has source beats left
+        filling, left = {}, {}
+        for h, i in zip(self.halos, hl):
+            filling[h["dst"]] = i < h["held"]
+            left[h["dst"]] = i < firings_per_run[h["dst"]]
+        fills = [False] * len(self.halos)
+        fill_waits = False
         for k in self.order:
             u = self.units[k]
             taking = fired[k] % u.get("rows", 1) == 0
+
+            def beat(i):  # in-edge i offers a beat
+                return (offer[links[i]["src"]] if links[i]["depth"] == 0
+                        else occ[i] > 0 or (links[i].get("hold") and not taking))
+
             avail[k] = (ins[k]
-                        and all(offer[links[i]["src"]] if links[i]["depth"] == 0
-                                else occ[i] > 0 or (links[i].get("hold") and not taking)
+                        and all(beat(i) or (self._halo_edge(i) and not left[k])
                                 for i in self.ins[k])
                         and all(focc[i] > 0 for i, e in enumerate(self.fork_links)
                                 if e["dst"] == k))  # fmt: skip
             ii_ok = last[k] is None or c >= last[k] + u["ii"]
-            wants[k] = fired[k] < firings_per_run[k] and ii_ok and k not in blocked
+            wants[k] = (fired[k] < firings_per_run[k] and ii_ok and k not in blocked
+                        and not filling.get(k))
+            for x, h in enumerate(self.halos):  # a fill load: the source's beat, no room
+                if h["dst"] == k and filling[k]:
+                    there = (any(beat(i) for i in self.ins[k]) if h["input"] == "link"
+                             else bool(seen[self.place[k][h["input"]]]))
+                    fills[x] = there or not left[k]
+                    fill_waits = fill_waits or (h["input"] != "link" and not fills[x])
             wfire[k] = wants[k] and avail[k] and (u["span"] == 1 or lane[k] == u["span"] - 1)
             rows = u.get("rows", 1)  # NB (D191): a bank gives on a job's last ROWS firings
             gives[k] = wfire[k] and fired[k] % job_beats[k] >= job_beats[k] - rows
             head[k] = u["L"] > 0 and slots[k][-1]
             offer[k] = head[k] if u["L"] > 0 else gives[k]
         notes = []
-        busy_cls = waits = False
+        busy_cls, waits = any(fills), fill_waits
         frozen, fires, seeded, takes = [False] * n, [False] * n, [False] * n, [False] * n
         pushes, reads = [False] * n, [False] * n
         for k in reversed(self.order):
             u = self.units[k]
             mine = ready[outs.index(k)] or not sending[outs.index(k)] if k in outs else True
-            room = mine and all(
-                fires[links[i]["dst"]] if links[i]["depth"] == 0
-                else occ[i] < links[i]["depth"]
-                or (takes[links[i]["dst"]] if links[i].get("hold") else fires[links[i]["dst"]])
-                for i in self.outs[k])
+
+            def taken(i):  # out-edge i's consumer takes its beat: a firing, a held take, a
+                d = links[i]["dst"]  # halo's pop (a fill load or a firing, with source left)
+                if links[i].get("hold"):
+                    return takes[d]
+                if self._halo_edge(i):
+                    x = next(x for x, h in enumerate(self.halos) if h["dst"] == d)
+                    return (fills[x] or fires[d]) and left[d]
+                return fires[d]
+
+            room = mine and all(taken(i) if links[i]["depth"] == 0
+                                else occ[i] < links[i]["depth"] or taken(i)
+                                for i in self.outs[k])
             frozen[k] = (head[k] if u["L"] > 0 else gives[k]) and not room
             fire = push = read = False
             if not frozen[k]:
@@ -479,4 +577,5 @@ class GroupRule:
                 notes.append(f"{u['name']} pushes")
             fires[k], pushes[k], reads[k] = fire, push, read
         return {"fire": fires, "push": pushes, "read": reads, "frozen": frozen, "gives": gives,
-                "seeded": seeded, "takes": takes, "notes": notes, "busy": busy_cls, "waits": waits}
+                "seeded": seeded, "takes": takes, "notes": notes, "busy": busy_cls, "waits": waits,
+                "fills": fills}

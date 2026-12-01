@@ -74,8 +74,9 @@
 //       is e_(l+t), read from the input in its own cycle; on load the held
 //       beats shift by one, the input the newest. Its output is T beats, tap
 //       t in words [t * out_words / T, (t + 1) * out_words / T) (out_beats
-//       T), each beat laid out as the input's; the fill (a job's first H
-//       beats give no output) is the control model's
+//       T), each beat laid out as the input's; the fill and the flush (a
+//       run's first H loads fire nothing, its last H load zeros) are the
+//       control model's (snax_group.hpp)
 //
 // The registry (snax_datapath_new) builds one by its catalogue name from a
 // unit's params (SnaxDatapathParams), or says why it cannot.

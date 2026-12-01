@@ -43,7 +43,10 @@
 // bank row against y = A^T t, t broadcast from the link's hold register.
 // A forkbuf line is a fork link (the case's occupancy columns after the
 // links'); a unit's inputs are its outer ones but its seed, its fork links',
-// its links' in line order (a join's), then its seed.
+// its links' in line order (a join's), then its seed. A halo line is a halo
+// (the case's load columns after the occupancies): an outer source's valid
+// goes to step() apart from its unit's inputs, a sliced source pops on the
+// halo's pop, and each cycle's load is compared.
 //
 //   tb CASE...
 //
@@ -79,6 +82,7 @@ struct CycleLine
     std::vector<int> ready;     // each outer output's
     std::vector<int> fire, give;    // per unit
     std::vector<int> occupancy;     // per buffer
+    std::vector<int> loads;         // per halo, a load
     std::vector<int> took;          // with din: per sliced input, a word taken from its reader
     int sent = 0;                   // with dout: a word went to the writer
     int busy = 0;
@@ -92,6 +96,7 @@ struct Case
     std::vector<SnaxGroupRule::Link> links;
     std::vector<std::vector<std::pair<int, int>>> forks;   // per fork, its (unit, input)s
     std::vector<SnaxGroupRule::ForkLink> fork_links;        // forkbuf lines
+    std::vector<SnaxGroupRule::Halo> halos;                 // halo lines
     std::vector<int> outputs;           // the outputs' units, in the order of jobs and R
     std::vector<uint32_t> jobs = {1};   // one per output
     std::vector<std::vector<int>> place;    // per unit and outer input, its V column
@@ -199,8 +204,8 @@ static bool parse(const std::string &path, Case &c)
             {
                 buffers += e.depth > 0;
             }
-            size_t want = 2 + c.units.size() + (buffers ? 1 : 0) + (c.din.empty() ? 0 : 1) +
-                (c.dout > 1 ? 1 : 0);
+            size_t want = 2 + c.units.size() + (buffers ? 1 : 0) + (c.halos.empty() ? 0 : 1) +
+                (c.din.empty() ? 0 : 1) + (c.dout > 1 ? 1 : 0);
             CycleLine l;
             l.lineno = lineno;
             ok = cols.size() == want;
@@ -229,9 +234,15 @@ static bool parse(const std::string &path, Case &c)
                     l.occupancy = ints(cols[1 + c.units.size()]);
                     ok = l.occupancy.size() == buffers;
                 }
+                if (ok && !c.halos.empty())
+                {
+                    l.loads = ints(cols[1 + c.units.size() + (buffers ? 1 : 0)]);
+                    ok = l.loads.size() == c.halos.size();
+                }
                 if (ok && !c.din.empty())
                 {
-                    l.took = ints(cols[1 + c.units.size() + (buffers ? 1 : 0)]);
+                    l.took = ints(cols[1 + c.units.size() + (buffers ? 1 : 0) +
+                        (c.halos.empty() ? 0 : 1)]);
                     ok = l.took.size() == c.din.size();
                 }
                 if (ok && c.dout > 1)
@@ -362,6 +373,32 @@ static bool parse(const std::string &path, Case &c)
             {
                 e.from_input = c.forks[e.fork][0].second;
                 c.fork_links.push_back(e);
+            }
+        }
+        else if (key == "halo")
+        {
+            // halo U input J held H | halo U link held H
+            std::string to, k1, k2;
+            SnaxGroupRule::Halo h;
+            h.to = -1;
+            ok = (bool)(ss >> to >> k1);
+            if (ok && k1 == "input")
+            {
+                ok = (bool)(ss >> h.input) && h.input >= 0;
+            }
+            else
+            {
+                ok = ok && k1 == "link";
+            }
+            ok = ok && ss >> k2 >> h.held && k2 == "held" && h.held >= 1;
+            for (size_t k = 0; k < c.units.size(); k++)
+            {
+                h.to = c.units[k].name == to ? (int)k : h.to;
+            }
+            ok = ok && h.to != -1 && (h.input < 0 || h.input < c.units[h.to].inputs);
+            if (ok)
+            {
+                c.halos.push_back(h);
             }
         }
         else if (key == "outputs")
@@ -783,7 +820,7 @@ static std::string configure(const Case &c, SnaxGroupRule &rule)
             forks.back().push_back(m.first);
         }
     }
-    return rule.configure(cfgs, c.links, c.outputs, forks, c.fork_links);
+    return rule.configure(cfgs, c.links, c.outputs, forks, c.fork_links, c.halos);
 }
 
 static int run(const Case &c)
@@ -840,6 +877,7 @@ static int run(const Case &c)
         size_t unit;
         bool seed;
         bool hold;
+        int halo = -1;      // the halo it feeds: it pops on the halo's pop
         SnaxSlicer slicer;
         uint32_t taken = 0;
         uint64_t popped = 0;
@@ -860,6 +898,10 @@ static int run(const Case &c)
                     s.seed = c.units[k].seed && i == c.units[k].inputs - 1;
                     s.hold = std::find(c.units[k].hold.begin(), c.units[k].hold.end(), i) !=
                         c.units[k].hold.end();
+                    for (size_t h = 0; h < c.halos.size(); h++)
+                    {
+                        s.halo = c.halos[h].to == (int)k && c.halos[h].input == i ? (int)h : s.halo;
+                    }
                     found = true;
                 }
             }
@@ -912,13 +954,29 @@ static int run(const Case &c)
             {
                 seen[c.din[j].first] = sliced[j].slicer.full;
             }
-            std::vector<bool> inputs, seeds, holds;
+            std::vector<bool> inputs, seeds, holds, halo_in(c.halos.size(), true);
+            for (size_t h = 0; h < c.halos.size(); h++)
+            {
+                if (c.halos[h].input >= 0)
+                {
+                    halo_in[h] = seen[c.place[c.halos[h].to][c.halos[h].input]];
+                }
+            }
             for (size_t k = 0; k < c.units.size(); k++)
             {
                 const UnitLine &u = c.units[k];
                 bool all = true, kept = true;
                 for (int i = 0; i < u.inputs - (int)u.seed; i++)
                 {
+                    bool source = false;    // a halo's: apart, in halo_in
+                    for (const SnaxGroupRule::Halo &h : c.halos)
+                    {
+                        source = source || (h.to == (int)k && h.input == i);
+                    }
+                    if (source)
+                    {
+                        continue;
+                    }
                     bool held = std::find(u.hold.begin(), u.hold.end(), i) != u.hold.end();
                     (held ? kept : all) = (held ? kept : all) && seen[c.place[k][i]];
                 }
@@ -933,14 +991,14 @@ static int run(const Case &c)
                 room[outputs[o]] = l.ready[o];
             }
             room[output] = packer.room(l.ready[0], last);
-            step = rule.step(cycle, inputs, seeds, holds, room);
+            step = rule.step(cycle, inputs, seeds, holds, halo_in, room);
             // NB (D180): pop on the unit's firing (a seed's take), then take the reader's word
             // when the slicer was empty or that was its last pop
             for (size_t j = 0; j < sliced.size(); j++)
             {
                 Sliced &s = sliced[j];
-                bool pop = s.seed ? step.units[s.unit].seed : s.hold ? step.units[s.unit].take
-                    : step.units[s.unit].fire;
+                bool pop = s.halo >= 0 ? step.halos[s.halo].pop : s.seed ? step.units[s.unit].seed
+                    : s.hold ? step.units[s.unit].take : step.units[s.unit].fire;
                 bool open = s.slicer.open(pop);
                 if (pop)
                 {
@@ -1309,6 +1367,14 @@ static int run(const Case &c)
                     std::to_string(l.occupancy[b]));
             }
             b++;
+        }
+        for (size_t h = 0; busy && h < c.halos.size(); h++)
+        {
+            if (step.halos[h].load != (bool)l.loads[h])
+            {
+                fail("halo " + std::to_string(h) + ": load " + std::to_string(step.halos[h].load) +
+                    ", expected " + std::to_string(l.loads[h]));
+            }
         }
         for (size_t k = 0; busy && k < c.fork_links.size(); k++, b++)
         {

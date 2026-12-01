@@ -20,6 +20,7 @@ A group is a graph of units whose links are edges, each a wire (depth 0) or a bu
 - **Fork buffer.** A fork may give its beat to a unit further down a chain through a buffer of depth D: its beat is taken when every member fires and the buffer has room (occupancy < D, or its consumer fires), the consumer's input has a beat while the buffer holds one, popped on each of its firings. Such a fork may have one member; the buffer joins its consumer's chain to the fork's, as a member does.
 - **Busy.** The group is busy from the cycle after the start to the push of the last unit's last result (every chain's); its classes are judged at its boundary (`docs/EVENTS.md`), stall_out when any output's unit is frozen.
 - **Slicer** (`snax_group.hpp`'s `SnaxSlicer`, snax-forge's `FifoSlicer`). With d_in pops to a word, the unit sees the held word, not the reader's valid; a firing (a seed's take) pops a slice and the d_in-th empties it; the slicer takes the reader's word when empty or on that last pop, only while busy, so the word shows the cycle after. The start drops what it holds.
+- **Halo** (D211). A halo gives one stream to a unit's window taps through a link of H beats: its source is one of the unit's outer inputs (its reader's or its slicer's) or its in-edge. The link loads N + H times a run, N the unit's firings: load i pops the source when i < N (else it loads zeros, the flush) and fires the unit when i ≥ H (else it only fills). A fill load needs the source's beat and no room; a firing load is the unit's firing, which needs the source's beat only while i < N. A link's beat is popped by the load, not the firing; a slicer before the halo pops on the load's pop.
 - **Packer** (`snax_group.hpp`'s `SnaxPacker`, snax-forge's `FifoPacker`). With d_out results to a word, the slice pointer clears at the start; a push puts the result's low 64 / d_out bits at the slice; the word goes to the writer when the slice is d_out − 1 or the push is the run's last result (counted, pushes = results − 1, not this cycle's push), the slices above zero. The outer output's room is the writer's ready only on such a sending push; a filling push needs none, so no cycle is added.
 
 ## A case file
@@ -32,6 +33,8 @@ Plain text; `#` starts a comment, blank lines are skipped. Header lines, then `c
 | `link FROM TO depth D [hold]` | an edge from unit FROM's output to unit TO's input after its outer ones, its fork buffers' and the links' to TO on earlier lines, before its seed (a chain: one fewer than its units): 0 a wire, >= 1 a buffer; `hold`, a buffer into a bank taken once a row; the occupancy columns follow the links' order |
 | `fork U.I U.I ...` | optional: outer input I (0-based among unit U's own) of each unit listed is one reader's, its `V` column once, at the first member's place |
 | `forkbuf F TO depth D` | optional: fork F's (0-based, the `fork` lines' order) beat through a buffer of depth D into unit TO's input after its outer ones; its occupancy column after the links' |
+| `halo U input J held H` | optional: unit U's outer input J (0-based among its own) feeds a halo link of H beats, which gives U's taps; its load column after the occupancies |
+| `halo U link held H` | optional: the same, the halo fed by U's in-edge |
 | `outputs U...` | with several chains: their sinks, in the order of the `jobs` values and the `R` columns |
 | `jobs J...` | the start's JOBS, one per output (`JOBS_<sink>` with several chains) |
 | `start CYCLE taken\|ignored\|refused` | the start, offered in that cycle, and its expected answer |
@@ -44,11 +47,12 @@ Plain text; `#` starts a comment, blank lines are skipped. Header lines, then `c
 | `din I D` | optional, one per sliced input: outer input I (0-based, the order of the `V` columns) through a slicer of D pops a word (2, 4 or 8), its `V` column then its reader's valid and the cycle lines with a `took` column |
 | `cycles` | the cycle lines follow |
 
-A cycle line is `V... R | F G | F G ... | O... | B`:
+A cycle line is `V... R | F G | F G ... | O... | L... | B`:
 
 - `V... R...`: the outer inputs' valid, unit by unit in port order (a seeded unit's seed last among its own, a forked input once), then each outer output's ready;
 - `F G` per unit: whether it fires (takes its input beat) and gives (pushes a result into its link or the outer output);
 - `O...`: per buffer its occupancy after the cycle (absent when every link is a wire);
+- `L...`, with `halo`: per halo whether its link loads (a fill, a firing's load or a flush);
 - `T...`, with `din`: per sliced input, whether its slicer took a word from the reader;
 - `S`, with `dout`: whether a word went to the writer;
 - `B`: busy.
@@ -92,6 +96,12 @@ The rule is stepped only in busy cycles, each unit's outer valids ANDed, a seed'
 | `join_backpressure` | the join over wires, y's writer not ready in cycles 3 to 5: the axpby holds, both sums hold their rows, the fork waits |
 | `join_two_readers` | the join without a fork (x read twice), mul_a's x missing in cycles 1 to 3: sum_b's first row waits, frozen, for sum_a's |
 | `bank_fork_seeded` | mvt's one pass at M = 3, ROWS = 2: x1's sum seeded per row (JOBS 3), x2's seeded bank (JOBS 1), y2 held, A forked, x2's seed missing in cycle 2: vmul waits for its fork |
+| `halo_in_h1`, `halo_in_h2` | the row blur alone (SimdLanes, L 0, T 1, JOBS 6), its halo on its reader at H = 1 and 2: H fill loads, then a load and a firing per beat, then H flush loads, N + H busy cycles |
+| `halo_in_h2_gap` | the same at H = 2, the reader without a beat in cycles 2 and 5 to 6: a fill load and a firing each wait (stall_in); the flush needs no source |
+| `halo_in_backpressure` | the same at H = 1, the writer not ready in cycles 1 to 2 and 5 to 6: the fill load needs no room and goes ahead, a firing's load waits with it (stall_out) |
+| `halo_slice_d4` | the same at H = 2, its source sliced 4: the slicer pops on the halo's pops, none in the flush |
+| `halo_link_d1`, `halo_link_d0` | gray (SimdLanes) -> a buffer of depth 1 or a wire -> the row blur, its halo fed by the link at H = 1: gray fires N times, its beat popped by each load (the fill's too), none by the flush |
+| `halo_link_d0_backpressure` | gray -> a wire -> the row blur at H = 2, the writer not ready in cycles 4 to 5: no load, so gray holds its result on the wire |
 | `slice_mac_bcast_d8` | a seeded Mac alone (T 4, JOBS 2), its b sliced 8 and broadcast: mvt's half 2 at int8; the broadcast is wires, so the rule sees the slicer only |
 
 Their busy cycles E - s, as snax-forge's contract gives them (its Cycles table, and the formulas C2 = JT + 2, C3 = JT + 1, C4 = JT + 2, C5 = J(T + W - 1) + 2, C6 = (J - 1) max(T, W) + T + W + 2):
@@ -107,4 +117,4 @@ Their busy cycles E - s, as snax-forge's contract gives them (its Cycles table, 
 
     tests/snax/group/run.sh
 
-It prints `PASS` per case (`, data` where the dot product, the seeded Mac's sums, a fork case's q and s or a bank's rows, r held a row and each row's seed beat when seeded, are checked too) and ends with `66 passed, 0 failed`.
+It prints `PASS` per case (`, data` where the dot product, the seeded Mac's sums, a fork case's q and s or a bank's rows, r held a row and each row's seed beat when seeded, are checked too) and ends with `79 passed, 0 failed`.

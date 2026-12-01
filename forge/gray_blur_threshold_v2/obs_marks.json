@@ -1,0 +1,57 @@
+[
+ {
+  "mark": 1,
+  "kind": "dma_in",
+  "label": "dma load_R"
+ },
+ {
+  "mark": 2,
+  "kind": "dma_in",
+  "label": "dma load_G"
+ },
+ {
+  "mark": 3,
+  "kind": "dma_in",
+  "label": "dma load_B"
+ },
+ {
+  "mark": 4,
+  "kind": "streamer_config",
+  "label": "streamer config rows"
+ },
+ {
+  "mark": 5,
+  "kind": "acc_config",
+  "label": "acc config rows"
+ },
+ {
+  "mark": 6,
+  "kind": "run",
+  "label": "run rows"
+ },
+ {
+  "mark": 7,
+  "kind": "streamer_config",
+  "label": "streamer config cols"
+ },
+ {
+  "mark": 8,
+  "kind": "acc_config",
+  "label": "acc config cols"
+ },
+ {
+  "mark": 9,
+  "kind": "run",
+  "label": "run cols"
+ },
+ {
+  "mark": 10,
+  "kind": "dma_out",
+  "label": "dma store_T"
+ },
+ {
+  "mark": 11,
+  "kind": "check",
+  "label": "check"
+ }
+]

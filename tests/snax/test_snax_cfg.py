@@ -429,14 +429,12 @@ class LinkDatapaths(unittest.TestCase):
                 ("Fifo", {}, "uint8", "not a link's datapath")):
             self.assertIn(why, snax_cfg.link_datapath_why(name, params, dtype))
 
-    def test_halo_held_and_outputs(self):
+    def test_halo_held(self):
         """H = ceil((T - 1) / W): 1 at W >= 2 with T 3, 2 at W 1 or at W 2 with T 5; a job of
         beats gives beats - H outputs."""
         for (taps, lanes), held in (((3, 4), 1), ((3, 8), 1), ((3, 1), 2), ((5, 2), 2),
                                     ((2, 1), 1), ((5, 32), 1), ((9, 4), 2)):
             self.assertEqual(snax_cfg.halo_held(taps, lanes), held, (taps, lanes))
-        self.assertEqual([snax_cfg.halo_outputs(b, 3, 4) for b in (0, 1, 3)], [0, 0, 2])
-        self.assertEqual(snax_cfg.halo_outputs(4, 3, 1), 2)
 
 
 class AccJson(unittest.TestCase):
@@ -1367,6 +1365,121 @@ class Atax(unittest.TestCase):
         del self.group()["fork_links"]
         self.fails(snax_cfg.CfgSlotError, "gen.fork: accelerator atax: the fork ['mul.a', "
                    "'mac.a']: mac.a's unit is fed by a link; a fork feeds the heads of chains")
+
+
+def blur_unit(name="rowblur", lanes=8, d_in=1) -> dict:
+    """snax-forge's row blur (blur_rows_v1): SimdLanes axpbypcz of three uint8 taps."""
+    port = {"dir": "in", "dtype": "uint8", "lanes": lanes}
+    return {"name": name, "brm": "simd", "datapath": "SimdLanes",
+            "ports": {"a": dict(port, port="a", **({"d_in": d_in} if d_in > 1 else {})),
+                      "b": dict(port, port="b"), "c": dict(port, port="c"),
+                      "out": dict(port, port="out", dir="out",
+                                  **({"d_out": 64 // (8 * lanes)} if lanes < 8 else {}))},
+            "opType": "uint16", "params": {"op": "axpbypcz", "k2": 2, "d": 4},
+            "timing": {"latency": 0, "ii": 1, "span": 1}, "csrs": []}
+
+
+def blur_acc(linked=False, lanes=8, d_in=1) -> dict:
+    """blur_rows_v1's accelerator.json (its halo on rowblur's reader), or I2's first group
+    (gray, a one-stream SimdLanes, linked into the halo)."""
+    csrs = [{"name": "START", "access": "rw", "offset": 0, "width": 1},
+            {"name": "JOBS", "access": "rw", "offset": 1, "width": 32},
+            {"name": "STATUS", "access": "ro", "offset": 2, "width": 2},
+            {"name": "BUSY_COUNTER", "access": "ro", "offset": 3, "width": 32}]
+    units = [blur_unit(lanes=lanes, d_in=d_in)]
+    links = []
+    if linked:
+        gray = blur_unit("gray")
+        gray["ports"] = {"a": gray["ports"]["a"], "out": gray["ports"]["out"]}
+        gray.update(opType="uint8", params={"op": "add", "k": 0})
+        units.insert(0, gray)
+        links = [{"name": "y", "from": "gray.out", "to": "rowblur.a", "depth": 1}]
+    return {"design_point": "out/design/blur_rows_v1/design_point.json",
+            "tag": "snax_forge_blur_rows_v1",
+            "accelerators": [{"name": "rowblur", "inputs": ["gray.a" if linked else "rowblur.a"],
+                              "outputs": ["rowblur.out"],
+                              "groups": [{"name": "rowblur", "csrs": csrs, "units": units,
+                                          "links": links,
+                                          "halos": [{"name": "Y", "taps": ["rowblur.a",
+                                                                           "rowblur.b",
+                                                                           "rowblur.c"]}]}]}]}
+
+
+class Halo(unittest.TestCase):
+    """A halo: the row blur's three taps from one stream, on its reader (sliced at one
+    lane) or behind gray's link; each refused case in snax-forge's words (gen.halo)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def load(self, acc):
+        path = write_design(Path(self.tmp.name), acc, streamer([1], [1]), 2, 2)
+        (slot,) = snax_cfg.load(path).cores[0].accelerators
+        return slot.description
+
+    def fails(self, acc, kind, text):
+        with self.assertRaises(kind) as ctx:
+            self.load(acc)
+        self.assertIn(text, ctx.exception.why)
+
+    def test_read(self):
+        for linked, lanes, d_in in ((False, 8, 1), (False, 1, 8), (True, 8, 1)):
+            with self.subTest(linked=linked, lanes=lanes):
+                (acc,) = self.load(blur_acc(linked, lanes, d_in)).accelerators
+                (group,) = acc.groups
+                self.assertEqual(group.halos, [snax_cfg.Halo("Y", ["rowblur.a", "rowblur.b",
+                                                                   "rowblur.c"])])
+                self.assertEqual(group.halos[0].unit, "rowblur")
+                self.assertEqual(acc.inputs, ["gray.a" if linked else "rowblur.a"])
+
+    def test_later_taps_are_no_outer_inputs(self):
+        acc = blur_acc()
+        acc["accelerators"][0]["inputs"] = ["rowblur.a", "rowblur.b", "rowblur.c"]
+        self.fails(acc, snax_cfg.CfgSlotError, "gen.outer: ['rowblur.a', 'rowblur.b', "
+                   "'rowblur.c']; the unlinked ports are ['rowblur.a']")
+        acc = blur_acc()
+        del acc["accelerators"][0]["groups"][0]["halos"]
+        self.fails(acc, snax_cfg.CfgSlotError, "gen.outer: ['rowblur.a']; the unlinked ports "
+                   "are ['rowblur.a', 'rowblur.b', 'rowblur.c']")
+
+    def test_gen_halo(self):
+        """Malformed taps, taps not alike, a sliced later tap, a broadcast stream, a later tap
+        on a link."""
+        def halo(acc):
+            return acc["accelerators"][0]["groups"][0]["halos"][0]
+
+        acc = blur_acc()
+        halo(acc)["taps"] = ["rowblur.a"]
+        self.fails(acc, snax_cfg.CfgSlotError, "gen.halo: ['rowblur.a']; a halo's taps are two or "
+                   "more in ports")
+        for taps in (["rowblur.a", "rowblur.a", "rowblur.b"], ["rowblur.a", "rowblur.out"],
+                     ["rowblur.a", "rowblur.x"]):
+            acc = blur_acc()
+            halo(acc)["taps"] = taps
+            with self.subTest(taps=taps):
+                self.fails(acc, snax_cfg.CfgSlotError, f"gen.halo: group rowblur's halo Y: taps "
+                           f"{taps}; a halo cuts one stream into two or more in ports of one "
+                           "unit of the group, each once")
+        acc = blur_acc()
+        acc["accelerators"][0]["groups"][0]["units"][0]["ports"]["c"]["dtype"] = "int8"
+        acc["accelerators"][0]["groups"][0]["units"][0]["opType"] = "int16"
+        self.fails(acc, snax_cfg.CfgSlotError, "rowblur.c is 8 lanes of int8, rowblur.a 8 of "
+                   "uint8; every tap is a window of the same beats")
+        acc = blur_acc(lanes=1, d_in=8)
+        acc["accelerators"][0]["groups"][0]["units"][0]["ports"]["b"]["d_in"] = 8
+        self.fails(acc, snax_cfg.CfgSlotError, "rowblur.b has a slicer, a broadcast or a hold, or "
+                   "is a seed; a later tap takes its window from the halo alone")
+        acc = blur_acc()
+        acc["accelerators"][0]["groups"][0]["units"][0]["ports"]["a"]["broadcast"] = True
+        self.fails(acc, snax_cfg.CfgSlotError, "rowblur.a is a broadcast, held, a seed or forked")
+        acc = blur_acc(linked=True)
+        acc["accelerators"][0]["groups"][0]["links"][0]["to"] = "rowblur.b"
+        acc["accelerators"][0]["inputs"] = ["gray.a", "rowblur.a"]
+        self.fails(acc, snax_cfg.CfgSlotError, "rowblur.b is on a link too; only the first tap "
+                   "may be a link's")
 
 
 class Dot1(unittest.TestCase):
