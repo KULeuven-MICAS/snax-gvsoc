@@ -1371,7 +1371,7 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
             {
                 std::fill(o.beat.begin(), o.beat.end(), 0);
             }
-            if (moved && o.broadcast)
+            if (moved && o.broadcast && !o.copied)   // a copied unit's map broadcasts
             {
                 snax_broadcast(o.beat.data(), o.lanes, o.type, o.wide.data());
             }
