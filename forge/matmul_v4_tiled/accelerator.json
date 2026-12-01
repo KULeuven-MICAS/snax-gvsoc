@@ -1,0 +1,83 @@
+{
+ "design_point": "out/design/matmul_v4_tiled/design_point.json",
+ "tag": "snax_forge_matmul_v4",
+ "accelerators": [
+  {
+   "name": "matmul",
+   "inputs": ["mul.a", "mul.b"],
+   "outputs": ["sum.out"],
+   "groups": [
+    {
+     "name": "matmul",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 0, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 1, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 3, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 4, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "mul",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "copies": [8, 8],
+       "ports": {
+        "a": {
+         "port": "a",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 8,
+         "beat": {"copies": [8, 0], "lane": 1}
+        },
+        "b": {
+         "port": "b",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 8,
+         "beat": {"copies": [0, 1], "lane": 8}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 8,
+         "beat": {"copies": [64, 8], "lane": 1}
+        }
+       },
+       "opType": "int32",
+       "params": {"op": "mul"},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      },
+      {
+       "name": "sum",
+       "brm": "accumulate",
+       "datapath": "TreeAccumulate",
+       "copies": [8, 8],
+       "ports": {
+        "a": {
+         "port": "in",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 8,
+         "beat": {"copies": [64, 8], "lane": 1}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [8, 1], "lane": 0}
+        }
+       },
+       "params": {"op": "add"},
+       "timing": {"latency": 1, "ii": 1, "span": 1},
+       "csrs": [{"name": "JOB_BEATS", "access": "rw", "offset": 2, "width": 32}]
+      }
+     ],
+     "links": [{"name": "c_prod", "from": "mul.out", "to": "sum.a", "depth": 0}]
+    }
+   ]
+  }
+ ]
+}
