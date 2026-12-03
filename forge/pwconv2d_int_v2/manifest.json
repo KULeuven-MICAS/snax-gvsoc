@@ -1,0 +1,20 @@
+{
+ "design": "pwconv2d_int_v2",
+ "design_point": "out/design/pwconv2d_int_v2/design_point.json",
+ "symbols": {"CI": 16, "CO": 16, "P": 12},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_pwconv2d_int_v2_streamer_pw.hjson", "accelerator.json", "include/streamer_pw_csr_addr_map.h", "include/pw_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0/group_pw",
+ "csrs": {
+  "streamers": [{"name": "pw", "first": 960, "last": 997, "trace": "snax_acc0/streamer_pw"}],
+  "accelerator": {
+   "PW_RW_START": 998,
+   "PW_RW_JOBS": 999,
+   "PW_RW_SUM_JOB_BEATS": 1000,
+   "PW_RO_STATUS": 1001,
+   "PW_RO_BUSY_COUNTER": 1002
+  }
+ },
+ "tasks": [{"name": "tmp1_mult_pw", "beats": 8, "csrs": {"JOBS": 4, "SUM_JOB_BEATS": 2}}]
+}
