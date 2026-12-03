@@ -144,6 +144,7 @@ struct SnaxDatapathParams
     bool seed = false;      // a fold's seed: its last input, its output's lanes (one element
                             // in one word on a fold that sums its lanes)
     int taps = 0;           // a HaloLink's windows T
+    bool copy = false;      // one copy of a copied unit: SnaxCopies packs its lanes from bit 0
 };
 
 
@@ -177,9 +178,11 @@ protected:
 };
 
 
+// The 64-bit words lanes of t take: whole words, one holding a slice, or a copy's lanes
+// packed from bit 0 (D220), the last word part filled
 inline int snax_words(int lanes, SnaxType t)
 {
-    return std::max(1, lanes * t.width / 64);
+    return std::max(1, (lanes * t.width + 63) / 64);
 }
 
 
@@ -763,7 +766,9 @@ inline std::unique_ptr<SnaxDatapath> snax_datapath_new(const std::string &name,
         const SnaxType &t = p.in_types[i];
         // a lane fold's seed: one element in one word
         bool seed = p.seed && i + 1 == p.in_types.size() && it->second.reduces;
-        if (it->second.whole_words && !seed && !snax_whole_words(p.lanes, t))
+        // NB (D220): a copy's lanes are cut from the beat by its map, so only the beat need
+        // fill whole words (the group's and snax_cfg.py's check), not one copy's lanes
+        if (it->second.whole_words && !seed && !p.copy && !snax_whole_words(p.lanes, t))
         {
             *why = "an input's lanes are neither whole 64-bit words nor a slice of one";
             return nullptr;
