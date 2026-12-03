@@ -9,10 +9,12 @@
 // groups dot (0) and vadd (1); movers reader0 (8),
 // reader1 (8), writer0 (8); dot's ports vmul.a, vmul.b on the readers and
 // vsum.out (1 channel) on the writer, vadd's vadd.a, vadd.b, vadd.out (8).
-// Exit 1 on a difference.
+// Then a run of n words on a mover of 1 x 3 x k (D222), with the streamer's
+// address split and enables (snax_agu.hpp). Exit 1 on a difference.
 
 #include <cstdio>
 #include <vector>
+#include "snax_agu.hpp"
 #include "snax_port_mux.hpp"
 
 
@@ -41,6 +43,86 @@ static bool refused(int nb_groups, std::vector<SnaxMuxMover> movers,
         return true;
     }
     return false;
+}
+
+
+// A run of n words at stride t bytes on a reader and a writer of spatial bounds 1 x 3 x k (the
+// depthwise's window, group 0's, k raised to fit), group 1's port: the program's nested strides
+// s = t, t B0, t B0 B1 (one channel: 0) and ENABLED_CHANNEL (1 << n) - 1 by 32-bit CSR, as
+// snax-forge's lower/c.py writes them. Every channel's offset and enable, then the user's
+// words through the mux: read, its i-th is the word at i t; written, only those words change.
+static void run_on_mover(uint32_t k, uint32_t n, uint32_t t)
+{
+    const std::vector<uint32_t> bounds = {1, 3, k};
+    const uint32_t channels = 3 * k;
+    std::vector<uint32_t> strides;
+    uint32_t step = t;
+    for (uint32_t b : bounds)
+    {
+        strides.push_back(n == 1 ? 0 : step);
+        step *= b;
+    }
+    std::vector<uint32_t> mask((channels + 31) / 32, 0);
+    for (uint32_t c = 0; c < n; c++)
+    {
+        mask[c / 32] |= 1u << (c % 32);
+    }
+    for (uint32_t c = 0; c < channels; c++)
+    {
+        uint32_t offset = snax_spatial_offset(bounds, strides, c);
+        bool on = snax_channel_on(mask.data(), c);
+        if (on != (c < n) || (on && offset != (n == 1 ? 0 : c * t)))
+        {
+            printf("k %u, n %u, t %u: channel %u at %u, %s\n", k, n, t, c, offset,
+                on ? "on" : "off");
+            failures++;
+        }
+    }
+
+    // Memory of 64-bit words, the run from word 4
+    const uint32_t base = 32;
+    std::vector<uint64_t> mem(base / 8 + channels * (t / 8) + 8);
+    for (size_t i = 0; i < mem.size(); i++)
+    {
+        mem[i] = 1000 + i;
+    }
+    SnaxPortMuxRule rule(2, {{true, (int)channels}, {false, (int)channels}},
+        {{0, 0, (int)channels}, {0, 1, (int)channels}, {1, 0, (int)n}, {1, 1, (int)n}});
+    rule.reset();
+    CHECK(rule.select(1, false) == SNAX_MUX_OK);
+
+    // Read: a lane off puts a 0 word in the beat
+    std::vector<uint64_t> wide(channels), beat(n);
+    for (uint32_t c = 0; c < channels; c++)
+    {
+        uint32_t at = base + snax_spatial_offset(bounds, strides, c);
+        wide[c] = snax_channel_on(mask.data(), c) ? mem[at / 8] : 0;
+    }
+    rule.to_port(2, wide.data(), beat.data());
+    for (uint32_t i = 0; i < n; i++)
+    {
+        CHECK(beat[i] == mem[(base + i * t) / 8]);
+    }
+
+    // Write: a lane off drops its word
+    std::vector<uint64_t> after = mem;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        beat[i] = 5000 + i;
+    }
+    rule.to_mover(3, beat.data(), wide.data());
+    for (uint32_t c = 0; c < channels; c++)
+    {
+        if (snax_channel_on(mask.data(), c))
+        {
+            after[(base + snax_spatial_offset(bounds, strides, c)) / 8] = wide[c];
+        }
+    }
+    for (size_t w = 0; w < mem.size(); w++)
+    {
+        bool in_run = w * 8 >= base && (w * 8 - base) % t == 0 && (w * 8 - base) / t < n;
+        CHECK(after[w] == (in_run ? 5000 + (w * 8 - base) / t : mem[w]));
+    }
 }
 
 
@@ -124,6 +206,21 @@ int main()
     }
     CHECK(narrow.check(1, false, 32) == SNAX_MUX_OK);
     CHECK(narrow.check(1, false, 64) == SNAX_MUX_WRONG_ACCESS);
+
+    // Runs on a mover of three spatial dimensions: the default ds_cnn_v1_1's reader0 (1 x 3 x 3:
+    // the conv's seed 8 words, the pool's 1) and at KWS's size (1 x 3 x 11: the conv's bias 32
+    // words in a row, the pointwise's weights 8); a stride of a word and of a row of 8 words
+    for (uint32_t t : {8u, 64u})
+    {
+        for (uint32_t n : {1u, 2u, 4u, 8u, 9u})
+        {
+            run_on_mover(3, n, t);
+        }
+        for (uint32_t n : {1u, 8u, 9u, 32u, 33u})
+        {
+            run_on_mover(11, n, t);
+        }
+    }
 
     // Reset selects group 0 again
     rule.reset();
