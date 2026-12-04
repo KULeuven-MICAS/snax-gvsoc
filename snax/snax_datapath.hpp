@@ -179,7 +179,7 @@ protected:
 
 
 // The 64-bit words lanes of t take: whole words, one holding a slice, or a copy's lanes
-// packed from bit 0 (D220), the last word part filled
+// packed from bit 0, the last word part filled
 inline int snax_words(int lanes, SnaxType t)
 {
     return std::max(1, (lanes * t.width + 63) / 64);

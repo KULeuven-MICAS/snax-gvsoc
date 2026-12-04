@@ -9,8 +9,9 @@
 // groups dot (0) and vadd (1); movers reader0 (8),
 // reader1 (8), writer0 (8); dot's ports vmul.a, vmul.b on the readers and
 // vsum.out (1 channel) on the writer, vadd's vadd.a, vadd.b, vadd.out (8).
-// Then a run of n words on a mover of 1 x 3 x k (D222), with the streamer's
-// address split and enables (snax_agu.hpp). Exit 1 on a difference.
+// Then a run of n words on a mover of 1 x 3 x k, laid as a shared mover's
+// user of another shape, with the streamer's address split and enables
+// (snax_agu.hpp). Exit 1 on a difference.
 
 #include <cstdio>
 #include <vector>
