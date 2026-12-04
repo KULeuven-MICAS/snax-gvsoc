@@ -1,0 +1,397 @@
+{
+ "design_point": "out/design/ds_cnn_v1_1/design_point.json",
+ "tag": "snax_forge_ds_cnn_v1_1",
+ "accelerators": [
+  {
+   "name": "kws",
+   "inputs": ["mac.a", "mac.b", "mac.seed", "dwmul1.a", "dwmul1.b", "dwsum1.seed", "pwmul1.a", "pwmul1.b", "pwsum1.seed", "pool.a", "fcmul.a", "fcmul.b", "fcsum.seed"],
+   "outputs": ["requant0.out", "dwrq1.out", "pwrq1.out", "poolrq.out", "fcsum.out"],
+   "groups": [
+    {
+     "name": "conv",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 0, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 1, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 2, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 3, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "mac",
+       "brm": "mac",
+       "datapath": "Mac",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "int32", "lanes": 16, "d_in": 2, "broadcast": true},
+        "b": {"port": "b", "dir": "in", "dtype": "int8", "lanes": 16},
+        "seed": {"port": "seed", "dir": "in", "dtype": "int32", "lanes": 16},
+        "out": {"port": "out", "dir": "out", "dtype": "int32", "lanes": 16}
+       },
+       "opType": "int32",
+       "params": {"accumulate": true, "regOut": false, "T": 40},
+       "timing": {"latency": 1, "ii": 1, "span": 1},
+       "csrs": []
+      },
+      {
+       "name": "requant0",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "int32", "lanes": 16},
+        "out": {"port": "out", "dir": "out", "dtype": "int8", "lanes": 16}
+       },
+       "opType": "int32",
+       "params": {"op": "requant", "d": 1024, "lo": 0, "hi": 127},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      }
+     ],
+     "links": [{"name": "z0", "from": "mac.out", "to": "requant0.a", "depth": 0}]
+    },
+    {
+     "name": "dw1",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 4, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 5, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 6, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 7, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "dwmul1",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "copies": [8],
+       "ports": {
+        "a": {
+         "port": "a",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 9,
+         "beat": {"copies": [1], "lane": 8}
+        },
+        "b": {
+         "port": "b",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 9,
+         "beat": {"copies": [1], "lane": 8}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 9,
+         "beat": {"copies": [9], "lane": 1}
+        }
+       },
+       "opType": "int32",
+       "params": {"op": "mul"},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      },
+      {
+       "name": "dwsum1",
+       "brm": "accumulate",
+       "datapath": "TreeAccumulate",
+       "copies": [8],
+       "ports": {
+        "a": {
+         "port": "in",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 9,
+         "beat": {"copies": [9], "lane": 1}
+        },
+        "seed": {
+         "port": "seed",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [1], "lane": 0}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [1], "lane": 0}
+        }
+       },
+       "params": {"op": "add", "T": 1},
+       "timing": {"latency": 1, "ii": 1, "span": 1},
+       "csrs": []
+      },
+      {
+       "name": "dwrq1",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "copies": [8],
+       "ports": {
+        "a": {
+         "port": "a",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [1], "lane": 0}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int8",
+         "lanes": 1,
+         "beat": {"copies": [1], "lane": 0}
+        }
+       },
+       "opType": "int32",
+       "params": {"op": "requant", "d": 512, "lo": 0, "hi": 127},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      }
+     ],
+     "links": [
+      {"name": "prod1", "from": "dwmul1.out", "to": "dwsum1.a", "depth": 0},
+      {"name": "z1", "from": "dwsum1.out", "to": "dwrq1.a", "depth": 0}
+     ]
+    },
+    {
+     "name": "pw1",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 8, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 9, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 11, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 12, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "pwmul1",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "copies": [2, 8],
+       "ports": {
+        "a": {
+         "port": "a",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 8,
+         "beat": {"copies": [8, 0], "lane": 1}
+        },
+        "b": {
+         "port": "b",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 8,
+         "beat": {"copies": [0, 1], "lane": 8}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 8,
+         "beat": {"copies": [64, 8], "lane": 1}
+        }
+       },
+       "opType": "int32",
+       "params": {"op": "mul"},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      },
+      {
+       "name": "pwsum1",
+       "brm": "accumulate",
+       "datapath": "TreeAccumulate",
+       "copies": [2, 8],
+       "ports": {
+        "a": {
+         "port": "in",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 8,
+         "beat": {"copies": [64, 8], "lane": 1}
+        },
+        "seed": {
+         "port": "seed",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [0, 1], "lane": 0}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [8, 1], "lane": 0}
+        }
+       },
+       "params": {"op": "add"},
+       "timing": {"latency": 1, "ii": 1, "span": 1},
+       "csrs": [{"name": "JOB_BEATS", "access": "rw", "offset": 10, "width": 32}]
+      },
+      {
+       "name": "pwrq1",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "copies": [2, 8],
+       "ports": {
+        "a": {
+         "port": "a",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [8, 1], "lane": 0}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int8",
+         "lanes": 1,
+         "beat": {"copies": [8, 1], "lane": 0}
+        }
+       },
+       "opType": "int32",
+       "params": {"op": "requant", "d": 1024, "lo": 0, "hi": 127},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      }
+     ],
+     "links": [
+      {"name": "prod2", "from": "pwmul1.out", "to": "pwsum1.a", "depth": 0},
+      {"name": "z2", "from": "pwsum1.out", "to": "pwrq1.a", "depth": 0}
+     ]
+    },
+    {
+     "name": "pool",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 13, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 14, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 16, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 17, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "pool",
+       "brm": "lane_accumulate",
+       "datapath": "LaneAccumulate",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "int8", "lanes": 8},
+        "out": {"port": "out", "dir": "out", "dtype": "int32", "lanes": 8}
+       },
+       "params": {},
+       "timing": {"latency": 1, "ii": 1, "span": 1},
+       "csrs": [{"name": "JOB_BEATS", "access": "rw", "offset": 15, "width": 32}]
+      },
+      {
+       "name": "poolrq",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "int32", "lanes": 8},
+        "out": {"port": "out", "dir": "out", "dtype": "int8", "lanes": 8}
+       },
+       "opType": "int32",
+       "params": {"op": "requant", "d": 128, "lo": 0, "hi": 127},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      }
+     ],
+     "links": [{"name": "s", "from": "pool.out", "to": "poolrq.a", "depth": 0}]
+    },
+    {
+     "name": "fc",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 18, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 19, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 21, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 22, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "fcmul",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "int8", "lanes": 8},
+        "b": {"port": "b", "dir": "in", "dtype": "int8", "lanes": 8},
+        "out": {"port": "out", "dir": "out", "dtype": "int32", "lanes": 8}
+       },
+       "opType": "int32",
+       "params": {"op": "mul"},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      },
+      {
+       "name": "fcsum",
+       "brm": "accumulate",
+       "datapath": "TreeAccumulate",
+       "ports": {
+        "a": {"port": "in", "dir": "in", "dtype": "int32", "lanes": 8},
+        "seed": {"port": "seed", "dir": "in", "dtype": "int32", "lanes": 1, "d_in": 2},
+        "out": {"port": "out", "dir": "out", "dtype": "int32", "lanes": 1, "d_out": 2}
+       },
+       "params": {"op": "add"},
+       "timing": {"latency": 1, "ii": 1, "span": 1},
+       "csrs": [{"name": "JOB_BEATS", "access": "rw", "offset": 20, "width": 32}]
+      }
+     ],
+     "links": [{"name": "tmp81_prod", "from": "fcmul.out", "to": "fcsum.a", "depth": 0}]
+    }
+   ],
+   "movers": [
+    {
+     "name": "reader0",
+     "role": "read",
+     "num_channel": 9,
+     "masked": true,
+     "users": [
+      {"group": "conv", "port": "mac.seed", "num_channel": 8},
+      {"group": "dw1", "port": "dwmul1.a", "num_channel": 9},
+      {"group": "pw1", "port": "pwmul1.b", "num_channel": 8},
+      {"group": "pool", "port": "pool.a", "num_channel": 1},
+      {"group": "fc", "port": "fcmul.a", "num_channel": 1}
+     ]
+    },
+    {
+     "name": "reader1",
+     "role": "read",
+     "num_channel": 9,
+     "masked": true,
+     "users": [
+      {"group": "conv", "port": "mac.b", "num_channel": 2},
+      {"group": "dw1", "port": "dwmul1.b", "num_channel": 9},
+      {"group": "pw1", "port": "pwsum1.seed", "num_channel": 4},
+      {"group": "fc", "port": "fcmul.b", "num_channel": 1}
+     ]
+    },
+    {
+     "name": "reader2",
+     "role": "read",
+     "num_channel": 4,
+     "masked": true,
+     "users": [
+      {"group": "conv", "port": "mac.a", "num_channel": 1},
+      {"group": "dw1", "port": "dwsum1.seed", "num_channel": 4},
+      {"group": "pw1", "port": "pwmul1.a", "num_channel": 2},
+      {"group": "fc", "port": "fcsum.seed", "num_channel": 1}
+     ]
+    },
+    {
+     "name": "writer0",
+     "role": "write",
+     "num_channel": 2,
+     "masked": true,
+     "users": [
+      {"group": "conv", "port": "requant0.out", "num_channel": 2},
+      {"group": "dw1", "port": "dwrq1.out", "num_channel": 1},
+      {"group": "pw1", "port": "pwrq1.out", "num_channel": 2},
+      {"group": "pool", "port": "poolrq.out", "num_channel": 1},
+      {"group": "fc", "port": "fcsum.out", "num_channel": 1}
+     ]
+    }
+   ],
+   "port_mux": {
+    "groups": ["conv", "dw1", "pw1", "pool", "fc"],
+    "csr": {"name": "PORT_MUX_SEL", "access": "rw", "offset": 23, "width": 3}
+   }
+  }
+ ]
+}
