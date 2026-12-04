@@ -312,6 +312,9 @@ private:
                     in[1], p.k1, p.k2, p.k3, out);
                 return;
             case SNAX_OP_RECIP:
+                // NB (D221): k at the firing for the whole result, where the RTL's divider reads
+                // k's pin in every stage: a slot's CSR holds still while results are in flight
+                // (the shell holds CSR writes while the group is busy)
                 snax_op_recip(p.lanes, p.in_types[0], p.op_type, p.out_type, in[0], p.k, out);
                 return;
             case SNAX_OP_QMUL:

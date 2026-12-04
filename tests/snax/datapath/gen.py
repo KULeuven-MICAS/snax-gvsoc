@@ -873,8 +873,10 @@ def iexp_piped(name, t_a, t_b, t_op, t_out, lanes, ks, below=True, steps=8, stag
 
 def recip_piped(name, t_a, t_op, t_out, lanes, k, stages, steps=10, a_range=None):
     """SimdLanes at recip: k // a at t_op, NumPy's floor division (0 where a is 0), k an int
-    (baked) or "csr" (a random value set before every third step); stages registers; a over
-    its type, or in a_range (the encoder's row sums)."""
+    (baked) or "csr" (a random value set before every third step, the pipeline drained first:
+    stages advances of a = 0, which give 0 whatever k the divider reads, as a busy group holds
+    its CSR writes until its pipeline is empty); stages registers; a over its type, or in
+    a_range (the encoder's row sums)."""
     T = NP[t_op]
     t = Test(name, "SimdLanes", [t_a], t_op, t_out, lanes, op="recip",
              **({} if k == "csr" else {"k": k}), **({"stages": stages} if stages else {}))
@@ -884,6 +886,10 @@ def recip_piped(name, t_a, t_op, t_out, lanes, k, stages, steps=10, a_range=None
     kv = k
     for i in range(steps):
         if k == "csr" and i % 3 == 0:
+            for _ in range(stages if i else 0):  # empty: no draw, so the tests after stay
+                zero = np.zeros(lanes, NP[t_a])
+                t.step(en(fire=0), [zero], t.regs[-1], advance=1)
+                t.regs = [np.zeros(lanes, NP[t_out])] + t.regs[:-1]
             kv = int(rand_edges(t_op, 1)[0])
             t.lines.append(f"set k {kv}")
         a = (rand_edges(t_a, lanes) if a_range is None
@@ -1136,12 +1142,10 @@ def main():
     state = RNG.bit_generator.state
     with np.errstate(over="ignore"):
         tests += encoder()
-    # the cross-check, drawn from the state after the halos, as it was written; less the test
-    # that writes recip's k while results are in its pipeline, which no program does (a busy
-    # group holds its CSR writes) and the RTL, reading k in every stage, does not follow
+    # the cross-check, drawn from the state after the halos, as it was written
     RNG.bit_generator.state = state
     with np.errstate(over="ignore", divide="ignore"):
-        tests += [t for t in cross() if t.lines[0] != "test recip_int32_w2_kcsr_s8"]
+        tests += cross()
     head = ("# The datapath classes' vectors (snax/snax_datapath.hpp), written by gen.py from "
             "NumPy; do not edit.\n")
     (HERE / "vectors.txt").write_text(head + "\n".join(t.text() for t in tests))
