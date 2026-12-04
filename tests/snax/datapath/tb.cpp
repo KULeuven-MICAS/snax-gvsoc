@@ -145,16 +145,22 @@ static bool parse(const std::string &path, std::vector<Test> &tests)
         }
         else if (key == "d" || key == "lo" || key == "hi")
         {
-            // axpbypcz's and requant's divisor, requant's bounds, threshold's hi: baked, decimal
+            // the divisor, the bounds, threshold's hi: baked, decimal, or requant's, qmul's and
+            // rqadd's `csr`, set by `set` lines
             std::string v;
             ok = (bool)(ss >> v) && !v.empty();
             SnaxDatapathParams &q = tests.back().p;
             (key == "d" ? q.has_d : key == "lo" ? q.has_lo : q.has_hi) = true;
-            if (ok)
+            if (ok && v == "csr")
+            {
+                (key == "d" ? q.d_csr : key == "lo" ? q.lo_csr : q.hi_csr) = true;
+            }
+            else if (ok)
             {
                 (key == "d" ? q.d : key == "lo" ? q.lo : q.hi) = bits_of(v);
             }
         }
+        else if (key == "stages") { ok = (bool)(ss >> tests.back().p.stages); }
         else if (key == "kcsr")
         {
             // a one-stream SimdLanes' k read from its CSR, set by `set` lines
@@ -201,6 +207,7 @@ static bool parse(const std::string &path, std::vector<Test> &tests)
             {
                 s.en.fire = e[0], s.en.first = e[1], s.en.read = e[2], s.en.lane = e[3];
                 s.en.en = e[4], s.en.load = e[5], s.en.wslot = e[6], s.en.rslot = e[7];
+                s.en.adv = e[4];  // a pipelined SimdLanes' adv: the step's en
                 s.en.row = e.size() == 10 ? e[8] : 0;
             }
             if (ok)
@@ -315,7 +322,9 @@ static int check_registry(int *count)
     SnaxDatapathParams two, one, plain, plain_bad, serial, link, one_k, two_k, axpby,
         axpby_no_k1, add_k1, mac_seed, mac_seed_bad, two_seed, plain_seed, bank, bank_seed,
         bank_plain, bank_none, xyz, xyz_two, xyz_d3, xyz_no_d, requant, requant_no_lo, requant_k,
-        threshold, threshold_no_k, two_d, halo, halo_one, halo_w1;
+        threshold, threshold_no_k, two_d, halo, halo_one, halo_w1, iexp, iexp_no_k3, iexp_k1r,
+        iexp_k1_0, recip, recip_no_k, qmul, qmul_d3, qmul_no_hi, two_dr, tree_max, tree_min,
+        serial_max, two_s2;
     two.in_types = {i64, i64};
     one.in_types = {i64};
     one_k.in_types = {i64};
@@ -393,7 +402,51 @@ static int check_registry(int *count)
     halo_one.taps = 1;
     halo_w1 = halo;
     halo_w1.lanes = 1;
+    // the encoder's: iexp, two inputs, k1 (at least 1), k2 and k3 baked; recip, one input, k,
+    // pipelined over 4 stages (latency 4); qmul, d from its CSR, lo and hi baked, a baked d a
+    // power of two, hi needed; d from a CSR on no other op; the folds at max, not min; any op
+    // over stages
+    iexp = two;
+    iexp.op = SNAX_OP_IEXP;
+    iexp.has_k1 = iexp.has_k2 = iexp.has_k3 = true;
+    iexp.k1 = 11;
+    iexp_no_k3 = iexp;
+    iexp_no_k3.has_k3 = false;
+    iexp_k1r = iexp;
+    iexp_k1r.k1_csr = true;
+    iexp_k1_0 = iexp;
+    iexp_k1_0.k1 = 0;
+    recip = one_k;
+    recip.op = SNAX_OP_RECIP;
+    recip.stages = 4;
+    recip_no_k = one;
+    recip_no_k.op = SNAX_OP_RECIP;
+    qmul = two;
+    qmul.op = SNAX_OP_QMUL;
+    qmul.has_d = qmul.d_csr = qmul.has_lo = qmul.has_hi = true;
+    qmul_d3 = qmul;
+    qmul_d3.d_csr = false;
+    qmul_d3.d = 3;
+    qmul_no_hi = qmul;
+    qmul_no_hi.has_hi = false;
+    two_dr = two;
+    two_dr.has_d = two_dr.d_csr = true;
+    tree_max = one;
+    tree_max.op = SNAX_OP_MAX;
+    tree_min = one;
+    tree_min.op = SNAX_OP_MIN;
+    serial_max = serial;
+    serial_max.op = SNAX_OP_MAX;
+    two_s2 = two;
+    two_s2.stages = 2;
     std::vector<Case> cases = {
+        {"SimdLanes", iexp, true, 0, 1}, {"SimdLanes", iexp_no_k3, false, 0, 0},
+        {"SimdLanes", iexp_k1r, false, 0, 0}, {"SimdLanes", iexp_k1_0, false, 0, 0},
+        {"SimdLanes", recip, true, 4, 1}, {"SimdLanes", recip_no_k, false, 0, 0},
+        {"SimdLanes", qmul, true, 0, 1}, {"SimdLanes", qmul_d3, false, 0, 0},
+        {"SimdLanes", qmul_no_hi, false, 0, 0}, {"SimdLanes", two_dr, false, 0, 0},
+        {"TreeAccumulate", tree_max, true, 1, 1}, {"TreeAccumulate", tree_min, false, 0, 0},
+        {"SerialAccumulate", serial_max, true, 1, 4}, {"SimdLanes", two_s2, true, 2, 1},
         {"SimdLanes", two, true, 0, 1}, {"SimdLanes", one_k, true, 0, 1},
         {"SimdLanes", xyz, true, 0, 1}, {"SimdLanes", xyz_two, false, 0, 0},
         {"SimdLanes", xyz_d3, false, 0, 0}, {"SimdLanes", xyz_no_d, false, 0, 0},

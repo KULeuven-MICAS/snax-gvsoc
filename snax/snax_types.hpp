@@ -32,17 +32,23 @@ static const char *const snax_op_names[SNAX_NB_OPS] =
     {"add", "sub", "mul", "and", "or", "xor", "min", "max"};
 
 // SimdLanes' ops of their own (no ElementwiseOp encoding), after the
-// ElementwiseOp ones, as snax-forge's SimdLanes.Axpby, Axpbypcz, Requant and
-// Threshold: k1 * a + k2 * b; (k1 * a + k2 * b + k3 * c) // d;
-// min(max(a // d, lo), hi); hi * min(max(a - k + 1, 0), 1)
+// ElementwiseOp ones, as snax-forge's SimdLanes.Axpby, Axpbypcz, Requant,
+// Threshold, Iexp, Recip, Qmul and Rqadd: k1 * a + k2 * b;
+// (k1 * a + k2 * b + k3 * c) // d; min(max(a // d, lo), hi);
+// hi * min(max(a - k + 1, 0), 1); I-BERT's exp of a - b; k // a;
+// min(max(a * b // d, lo), hi); min(max(a // d + b, lo), hi)
 static const int SNAX_OP_AXPBY = SNAX_NB_OPS;
 static const int SNAX_OP_AXPBYPCZ = SNAX_NB_OPS + 1;
 static const int SNAX_OP_REQUANT = SNAX_NB_OPS + 2;
 static const int SNAX_OP_THRESHOLD = SNAX_NB_OPS + 3;
-static const int SNAX_NB_NAMED_OPS = 4;
+static const int SNAX_OP_IEXP = SNAX_NB_OPS + 4;
+static const int SNAX_OP_RECIP = SNAX_NB_OPS + 5;
+static const int SNAX_OP_QMUL = SNAX_NB_OPS + 6;
+static const int SNAX_OP_RQADD = SNAX_NB_OPS + 7;
+static const int SNAX_NB_NAMED_OPS = 8;
 static const char *const snax_op_axpby_name = "axpby";
 static const char *const snax_named_ops[SNAX_NB_NAMED_OPS] =
-    {"axpby", "axpbypcz", "requant", "threshold"};
+    {"axpby", "axpbypcz", "requant", "threshold", "iexp", "recip", "qmul", "rqadd"};
 
 
 // An element's type: width 8, 16, 32 or 64 bits, and its signedness. A value
@@ -355,4 +361,142 @@ inline uint64_t snax_op_fold(int op, int lanes, SnaxType in_t, SnaxType out_t,
     }
     uint64_t sum = snax_op_tree(op, out_t, x.data(), lanes);
     return first ? sum : snax_op_compute(op, out_t, acc, sum);
+}
+
+
+// The integer of type t with bits v (its low t.width bits), sign-extended to 64 bits
+inline int64_t snax_lane_value(SnaxType t, uint64_t v)
+{
+    int shift = 64 - t.width;
+    return t.is_signed ? (int64_t)(v << shift) >> shift : (int64_t)(v & snax_lane_mask(t.width));
+}
+
+
+// The trailing zeros of d's t.width bits: the shift of a divisor d = 2^s read from a CSR,
+// t.width - 1 for a d of 0, which no program writes (Chisel's PriorityEncoder)
+inline int snax_trailing_zeros(SnaxType t, uint64_t d)
+{
+    for (int s = 0; s < t.width; s++)
+    {
+        if ((d >> s) & 1)
+        {
+            return s;
+        }
+    }
+    return t.width - 1;
+}
+
+
+// An iexp SimdLanes beat, I-BERT's exp of a - b (b a row's max), as NumPy's at t, wrapping:
+// g = b - a, z = g // k1 (floor, k1 > 0), p = -g + k1 z + k2 (= k2 - (g mod k1)),
+// v = p p + k3, out = v >> z (arithmetic at a signed t), 0 where z >= t's width, v where
+// z < 0 (a > b, outside its domain); k1, k2, k3 given as their bits. out's words are cleared.
+inline void snax_op_iexp(int lanes, SnaxType a_t, SnaxType b_t, SnaxType t, SnaxType out_t,
+    const uint64_t *a, const uint64_t *b, uint64_t k1, uint64_t k2, uint64_t k3, uint64_t *out)
+{
+    for (int w = 0; w < (lanes * out_t.width + 63) / 64; w++)
+    {
+        out[w] = 0;
+    }
+    uint64_t mask = snax_lane_mask(t.width);
+    for (int lane = 0; lane < lanes; lane++)
+    {
+        uint64_t x = snax_lane_cast(snax_lane_get(a, a_t.width, lane), a_t, t);
+        uint64_t y = snax_lane_cast(snax_lane_get(b, b_t.width, lane), b_t, t);
+        uint64_t g = (y - x) & mask;
+        bool big, neg = false;
+        uint64_t r, z;
+        if (t.is_signed)
+        {
+            // NB (D143): NumPy's floor division and its remainder in [0, k1); C++'s truncate
+            int64_t gv = snax_lane_value(t, g), kv = snax_lane_value(t, k1);
+            int64_t q = gv / kv, m = gv % kv;
+            if (m < 0)
+            {
+                q -= 1;
+                m += kv;
+            }
+            z = (uint64_t)q;
+            r = (uint64_t)m;
+            big = q >= t.width;
+            neg = q < 0;
+        }
+        else
+        {
+            uint64_t kv = k1 & mask;
+            z = g / kv;
+            r = g % kv;
+            big = z >= (uint64_t)t.width;
+        }
+        uint64_t p = (k2 - r) & mask;
+        uint64_t v = (p * p + k3) & mask;
+        uint64_t e = big ? 0 : neg ? v : t.is_signed
+            ? (uint64_t)(snax_lane_value(t, v) >> (int)z) & mask : v >> (int)z;
+        snax_lane_set(out, out_t.width, lane, snax_lane_cast(e, t, out_t));
+    }
+}
+
+
+// A recip SimdLanes beat, k // a as NumPy's at t: floor division (a negative quotient rounds
+// down, t's least value over -1 wraps to itself), 0 where a is 0; k given as its bits. out's
+// words are cleared here.
+inline void snax_op_recip(int lanes, SnaxType a_t, SnaxType t, SnaxType out_t,
+    const uint64_t *a, uint64_t k, uint64_t *out)
+{
+    for (int w = 0; w < (lanes * out_t.width + 63) / 64; w++)
+    {
+        out[w] = 0;
+    }
+    uint64_t mask = snax_lane_mask(t.width);
+    for (int lane = 0; lane < lanes; lane++)
+    {
+        uint64_t x = snax_lane_cast(snax_lane_get(a, a_t.width, lane), a_t, t);
+        uint64_t q;
+        if ((x & mask) == 0)
+        {
+            q = 0;
+        }
+        else if (!t.is_signed)
+        {
+            q = (k & mask) / (x & mask);
+        }
+        else
+        {
+            int64_t kv = snax_lane_value(t, k), xv = snax_lane_value(t, x);
+            if (xv == -1)
+            {
+                q = (0 - (uint64_t)kv) & mask;  // -k, wrapping: no overflow in C++
+            }
+            else
+            {
+                int64_t v = kv / xv, m = kv % xv;
+                q = (uint64_t)(m != 0 && ((m < 0) != (xv < 0)) ? v - 1 : v) & mask;
+            }
+        }
+        snax_lane_set(out, out_t.width, lane, snax_lane_cast(q, t, out_t));
+    }
+}
+
+
+// A qmul or rqadd SimdLanes beat, as NumPy's at t, wrapping:
+// min(max(a * b // d, lo), hi) (qmul) or min(max(a // d + b, lo), hi) (rqadd), d = 2^shift
+// (snax_floor_shift), min and max by t's signedness; lo and hi given as their bits. out's
+// words are cleared here.
+inline void snax_op_qmul_rqadd(bool qmul, int lanes, SnaxType a_t, SnaxType b_t, SnaxType t,
+    SnaxType out_t, const uint64_t *a, const uint64_t *b, int shift, uint64_t lo, uint64_t hi,
+    uint64_t *out)
+{
+    for (int w = 0; w < (lanes * out_t.width + 63) / 64; w++)
+    {
+        out[w] = 0;
+    }
+    for (int lane = 0; lane < lanes; lane++)
+    {
+        uint64_t x = snax_lane_cast(snax_lane_get(a, a_t.width, lane), a_t, t);
+        uint64_t y = snax_lane_cast(snax_lane_get(b, b_t.width, lane), b_t, t);
+        uint64_t q = qmul ? snax_floor_shift(t, snax_op_compute(SNAX_OP_MUL, t, x, y), shift)
+            : snax_op_compute(SNAX_OP_ADD, t, snax_floor_shift(t, x, shift), y);
+        uint64_t r = snax_op_compute(SNAX_OP_MIN, t, snax_op_compute(SNAX_OP_MAX, t, q, lo), hi);
+        snax_lane_set(out, out_t.width, lane, snax_lane_cast(r, t, out_t));
+    }
 }

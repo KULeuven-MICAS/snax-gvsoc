@@ -1411,6 +1411,7 @@ public:
             en[k].lane = u.lane;
             en[k].row = u.row;
             en[k].en = u.fire;
+            en[k].adv = !u.frozen;  // NB (D221): a pipelined unit's registers move with its slots
         }
         for (size_t i = 0; i < this->buffers.size(); i++)
         {

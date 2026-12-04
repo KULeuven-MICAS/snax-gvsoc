@@ -593,7 +593,7 @@ class AccJson(unittest.TestCase):
         self.acc = acc_json(VECADD)
         self.unit()["params"]["k2"] = 2
         self.fails(snax_cfg.CfgTypeError, "units[0].params.k2",
-                   "k2 is axpby's and axpbypcz's, not add's")
+                   "k2 is axpby's, axpbypcz's and iexp's, not add's")
         self.acc = acc_json(VECADD)
         self.unit()["params"]["op"] = "axpby"
         self.unit()["params"]["k1"] = 2 ** 63
@@ -626,8 +626,12 @@ class AccJson(unittest.TestCase):
         self.fails(snax_cfg.CfgKeyError, "units[0].params.d", "missing: axpbypcz takes d, baked in "
                    "params")
         self.unit()["params"]["d"] = 256
+        self.unit()["scalars"]["d"] = "uint16"
+        self.fails(snax_cfg.CfgTypeError, "units[0].scalars.d", "axpbypcz's d baked")
+        del self.unit()["scalars"]["d"]
         self.unit()["params"]["lo"] = 0
-        self.fails(snax_cfg.CfgTypeError, "units[0].params.lo", "lo is requant's, not axpbypcz's")
+        self.fails(snax_cfg.CfgTypeError, "units[0].params.lo",
+                   "lo is requant's, qmul's and rqadd's, not axpbypcz's")
         del self.unit()["params"]["lo"]
         self.unit()["params"]["k1"] = 2 ** 16
         self.fails(snax_cfg.CfgTypeError, "units[0].params.k1", "does not fit the opType uint16")
@@ -639,8 +643,8 @@ class AccJson(unittest.TestCase):
                    "2 inputs and 1 outputs; SimdLanes takes 3 and 1")
 
     def test_requant_and_threshold(self):
-        """requant takes d, lo and hi, all baked (a CSR holds none of them); threshold k, baked or
-        from its CSR, and hi; each one input at an opType that holds it."""
+        """requant takes d, lo and hi, each baked or from its CSR; threshold k, baked or from its
+        CSR, and hi, baked; each one input at an opType that holds it."""
         one = {"a": snax_cfg.Port("a", "int32", 8, "in"),
                "out": snax_cfg.Port("out", "int8", 8, "out")}
         requant = snax_cfg.Unit("acc", "simd", "SimdLanes", one, "int32",
@@ -654,12 +658,18 @@ class AccJson(unittest.TestCase):
                    "in params")
         self.unit()["params"]["lo"] = 0
         self.unit()["params"]["k"] = 3
-        self.fails(snax_cfg.CfgTypeError, "units[0].params.k", "k is threshold's, not requant's")
+        self.fails(snax_cfg.CfgTypeError, "units[0].params.k", "k is threshold's and recip's, not requant's")
         del self.unit()["params"]["k"]
-        del self.unit()["params"]["hi"]
         self.unit()["scalars"] = {"hi": "int32"}
-        self.fails(snax_cfg.CfgTypeError, "units[0].scalars.hi",
-                   "not a slot of SimdLanes a CSR holds (k, k1, k2, k3)")
+        self.fails(snax_cfg.CfgTypeError, "units[0].scalars.hi", "that is not baked")
+        hi_csr = snax_cfg.Unit("acc", "simd", "SimdLanes", one, "int32",
+                               {"op": "requant", "d": 1024, "lo": 0}, 0, 1,
+                               [Csr("HI", "rw", 2, 32, "hi")], scalars={"hi": "int32"})
+        self.acc = acc_json(accelerator("requant_v2", hi_csr, between=1))
+        self.rw = 3
+        (unit,) = self.load().description.groups[0].units
+        self.assertEqual((unit.params, unit.scalars),
+                         ({"op": "requant", "d": 1024, "lo": 0}, {"hi": "int32"}))
         u8 = {"a": snax_cfg.Port("a", "uint8", 8, "in"),
               "out": snax_cfg.Port("out", "uint8", 8, "out")}
         threshold = snax_cfg.Unit("acc", "simd", "SimdLanes", u8, "int16",
@@ -672,6 +682,9 @@ class AccJson(unittest.TestCase):
                                                        {"k": "int16"}))
         del self.unit()["params"]["hi"]
         self.fails(snax_cfg.CfgKeyError, "units[0].params.hi", "missing: threshold takes hi")
+        self.unit()["scalars"] = {"k": "int16", "hi": "int16"}
+        self.fails(snax_cfg.CfgTypeError, "units[0].scalars.hi", "threshold's hi baked")
+        self.unit()["scalars"] = {"k": "int16"}
         self.unit()["params"]["hi"] = 255
         self.unit()["opType"] = "int8"
         self.unit()["scalars"] = {"k": "int8"}
@@ -680,6 +693,69 @@ class AccJson(unittest.TestCase):
         self.unit()["ports"]["a"]["dtype"] = "int16"
         self.fails(snax_cfg.CfgSlotError, "snax_datapath_cfg.accelerators[0].groups",
                    "opType int8 does not hold its one input's type int16")
+
+    def test_the_encoders_ops(self):
+        """iexp takes k1 (at least 1), k2 and k3, all baked; recip k, baked or from its CSR, and
+        any stages, its latency; qmul and rqadd d, lo and hi, each baked or from its CSR (D, LO,
+        HI), a baked d a power of two; SerialAccumulate's op max, min refused."""
+        i8 = {p: snax_cfg.Port(p, "int8", 8, "in") for p in ("a", "b")}
+        i8["out"] = snax_cfg.Port("out", "int16", 8, "out")
+        iexp = snax_cfg.Unit("acc", "simd", "SimdLanes", i8, "int32",
+                             {"op": "iexp", "k1": 11, "k2": 21, "k3": 245}, 0, 1, [])
+        self.acc = acc_json(accelerator("iexp_v1", iexp))
+        self.streamer, self.rw = streamer([1, 1], [2]), 2
+        (unit,) = self.load().description.groups[0].units
+        self.assertEqual(unit.params, {"op": "iexp", "k1": 11, "k2": 21, "k3": 245})
+        self.unit()["params"]["k1"] = 0
+        self.fails(snax_cfg.CfgTypeError, "units[0].params.k1", "iexp divides by k1")
+        del self.unit()["params"]["k1"]
+        self.fails(snax_cfg.CfgKeyError, "units[0].params.k1", "missing: iexp takes k1, baked in "
+                   "params")
+        self.unit()["scalars"] = {"k1": "int32"}
+        self.fails(snax_cfg.CfgTypeError, "units[0].scalars.k1", "iexp's k1, k2, k3 baked")
+        i32 = {"a": snax_cfg.Port("a", "int32", 4, "in"), "out": snax_cfg.Port("out", "int32", 4,
+                                                                               "out")}
+        recip = snax_cfg.Unit("acc", "simd", "SimdLanes", i32, "int32",
+                              {"op": "recip", "stages": 4}, 4, 1,
+                              [Csr("K", "rw", 2, 32, "k")], scalars={"k": "int32"})
+        self.acc = acc_json(accelerator("recip_v1", recip, between=1))
+        self.streamer, self.rw = streamer([2], [2]), 3
+        (unit,) = self.load().description.groups[0].units
+        self.assertEqual((unit.params, unit.latency), ({"op": "recip", "stages": 4}, 4))
+        self.unit()["timing"]["latency"] = 0
+        self.fails(snax_cfg.CfgTargetError, "units[0].timing", "SimdLanes here is latency 4")
+        self.unit()["timing"]["latency"] = 4
+        self.unit()["params"]["stages"] = -1
+        self.fails(snax_cfg.CfgTypeError, "units[0].params.stages", "0 or more")
+        self.unit()["params"]["stages"] = 4
+        self.unit()["scalars"] = {}
+        self.unit()["csrs"] = []
+        self.rw = 2
+        self.fails(snax_cfg.CfgKeyError, "units[0].params.k", "missing: recip takes k")
+        two = {"a": snax_cfg.Port("a", "int32", 8, "in"), "b": snax_cfg.Port("b", "int32", 8, "in"),
+               "out": snax_cfg.Port("out", "int8", 8, "out")}
+        csrs = [Csr(n, "rw", 2 + i, 32, n.lower()) for i, n in enumerate(("D", "LO", "HI"))]
+        qmul = snax_cfg.Unit("acc", "simd", "SimdLanes", two, "int32", {"op": "qmul"}, 0, 1, csrs,
+                             scalars={"d": "int32", "lo": "int32", "hi": "int32"})
+        self.acc = acc_json(accelerator("qmul_v1", qmul, between=3))
+        self.streamer, self.rw = streamer([4, 4], [1]), 5
+        (unit,) = self.load().description.groups[0].units
+        self.assertEqual(unit.scalars, {"d": "int32", "lo": "int32", "hi": "int32"})
+        self.unit()["params"]["op"] = "rqadd"
+        self.load()
+        rqadd = snax_cfg.Unit("acc", "simd", "SimdLanes", two, "int32", {"op": "rqadd", "d": 3},
+                              0, 1, [Csr("LO", "rw", 2, 32, "lo"), Csr("HI", "rw", 3, 32, "hi")],
+                              scalars={"lo": "int32", "hi": "int32"})
+        self.acc = acc_json(accelerator("rqadd_v1", rqadd, between=2))
+        self.rw = 4
+        self.fails(snax_cfg.CfgTypeError, "units[0].params.d", "3: not a power of two")
+        del self.unit()["params"]["d"]
+        self.fails(snax_cfg.CfgKeyError, "units[0].params.d", "missing: rqadd takes d")
+        self.acc = acc_json(VECADD)
+        self.unit()["datapath"] = "SerialAccumulate"
+        self.unit()["params"] = {"op": "min"}
+        self.fails(snax_cfg.CfgTargetError, "units[0].params.op",
+                   "SerialAccumulate folds with add or max")
 
     def test_dtype_and_op(self):
         self.unit()["ports"]["out"]["dtype"] = "float64"
@@ -736,8 +812,11 @@ class AccJson(unittest.TestCase):
         self.unit()["opType"] = "int64"
         self.fails(snax_cfg.CfgTypeError, "units[0].opType", "a TreeAccumulate unit has none")
         del self.unit()["opType"]
-        self.unit()["params"]["op"] = "max"
-        self.fails(snax_cfg.CfgTargetError, "units[0].params.op", "TreeAccumulate adds")
+        self.unit()["params"]["op"] = "max"  # a row's max
+        self.assertEqual(self.load().description.groups[0].units[0].params, {"op": "max"})
+        self.unit()["params"]["op"] = "min"
+        self.fails(snax_cfg.CfgTargetError, "units[0].params.op",
+                   "TreeAccumulate folds with add or max")
         del self.unit()["params"]["op"]
         self.fails(snax_cfg.CfgKeyError, "units[0].params.op", "TreeAccumulate needs an op")
         self.unit()["params"]["op"] = "add"

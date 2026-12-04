@@ -79,20 +79,27 @@ accelerator.json, what the standard composite
                               SerialAccumulate, an in port of 1 lane at its
                               output's dtype, read once per job),
                               opType (SimdLanes and Mac),
-                              params (op: SimdLanes' and
-                              TreeAccumulate's, add, or SimdLanes' axpby, two
-                              inputs, k1 * a + k2 * b, axpbypcz, three,
-                              (k1 * a + k2 * b + k3 * c) // d, requant, one,
-                              min(max(a // d, lo), hi), or threshold, one,
-                              hi * min(max(a - k + 1, 0), 1); k: SimdLanes'
+                              params (op: SimdLanes', TreeAccumulate's and
+                              SerialAccumulate's, a fold's add or max (a
+                              SerialAccumulate's absent at add), or SimdLanes'
+                              axpby, two inputs, k1 * a + k2 * b, axpbypcz,
+                              three, (k1 * a + k2 * b + k3 * c) // d, requant,
+                              one, min(max(a // d, lo), hi), threshold, one,
+                              hi * min(max(a - k + 1, 0), 1), iexp, two,
+                              I-BERT's exp of a - b, recip, one, k // a, qmul,
+                              two, min(max(a * b // d, lo), hi), or rqadd, two,
+                              min(max(a // d + b, lo), hi); k: SimdLanes'
                               constant at one stream, its one input, an int of
-                              its opType, and threshold's; k1, k2, k3: axpby's
-                              and axpbypcz's baked; d, lo, hi: baked, d a power
-                              of two; accumulate, regOut: Mac's;
+                              its opType, threshold's and recip's; k1, k2, k3:
+                              axpby's and axpbypcz's, iexp's baked; d, lo, hi:
+                              baked, d a power of two; stages: SimdLanes'
+                              pipeline, its latency, absent at 0;
+                              accumulate, regOut: Mac's;
                               rows: a Mac's bank, absent at 1; T: a
                               fold's rate fixed at design time), scalars
                               (SimdLanes' slots read from CSRs, k at one
-                              stream, k1, k2, k3, each at its opType, none
+                              stream, k1, k2, k3, requant's, qmul's and
+                              rqadd's d, lo and hi, each at its opType, none
                               baked),
                               timing (latency, ii, span: 1 when missing), csrs
                               (its R/W ones: JOB_BEATS, a fold's without T, ROWS,
@@ -249,7 +256,7 @@ class Datapath:
     reduces: bool = False       # its output is one lane, one 64-bit word (the lanes summed)
     typed: bool = False         # it runs its op at an opType, its inputs' result type
     needs_op: bool = False      # params.op is given
-    only_op: str = None         # the one op it computes
+    ops: tuple = None           # the ops it computes (a fold's), any op when None
     seedable: bool = False      # it takes a seed port (SEED), its fold's start once per job
     lanewise: bool = False      # each lane computes on its own: an input may be a broadcast
 
@@ -264,15 +271,17 @@ def _accumulates(params: dict) -> bool:
 CATALOGUE = {
     'SimdLanes': Datapath(nb_inputs=lambda p: NAMED[p['op']][0] if p.get('op') in NAMED
                           else 1 if 'k' in p else 2, is_fold=lambda p: False,
-                          latency=lambda p: 0, typed=True, needs_op=True, lanewise=True),
+                          latency=lambda p: p.get('stages', 0), typed=True, needs_op=True,
+                          lanewise=True),
     'TreeAccumulate': Datapath(nb_inputs=lambda p: 1, is_fold=lambda p: True,
-                               latency=lambda p: 1, reduces=True, needs_op=True, only_op='add',
-                               seedable=True),
+                               latency=lambda p: 1, reduces=True, needs_op=True,
+                               ops=('add', 'max'), seedable=True),
     'Mac': Datapath(nb_inputs=lambda p: 2 if _accumulates(p) else 3, is_fold=_accumulates,
                     latency=lambda p: int(_accumulates(p) or bool(p.get('regOut', False))),
                     typed=True, seedable=True, lanewise=True),
     'SerialAccumulate': Datapath(nb_inputs=lambda p: 1, is_fold=lambda p: True,
-                                 latency=lambda p: 1, serial=True, reduces=True, seedable=True),
+                                 latency=lambda p: 1, serial=True, reduces=True, seedable=True,
+                                 ops=('add', 'max')),
     'LaneAccumulate': Datapath(nb_inputs=lambda p: 1, is_fold=lambda p: True,
                                latency=lambda p: 1),
 }
@@ -326,19 +335,23 @@ UNIT_RW = ('JOB_BEATS', 'ROWS', 'CARRY')
 # The op names (snax_types.hpp's snax_op_names), and SimdLanes' axpby
 OPS = ('add', 'sub', 'mul', 'and', 'or', 'xor', 'min', 'max')
 AXPBY = 'axpby'
-# SimdLanes' slots: k at one stream (and threshold's), axpby's and axpbypcz's k1 and k2,
-# axpbypcz's k3, the divisor d (axpbypcz's and requant's), requant's lo and hi (hi threshold's
-# too)
+# SimdLanes' slots: k at one stream (and threshold's and recip's), axpby's, axpbypcz's and
+# iexp's k1 and k2, axpbypcz's and iexp's k3, the divisor d (axpbypcz's, requant's, qmul's and
+# rqadd's), requant's, qmul's and rqadd's lo and hi (hi threshold's too)
 SLOTS = ('k', 'k1', 'k2', 'k3', 'd', 'lo', 'hi')
-# The slots a CSR may hold; d, lo and hi are baked into the hardware
-CSR_SLOTS = ('k', 'k1', 'k2', 'k3')
+# The slots a CSR may hold (where the op lets it: NAMED's fourth)
+CSR_SLOTS = ('k', 'k1', 'k2', 'k3', 'd', 'lo', 'hi')
 # SimdLanes' ops of their own (snax_types.hpp's snax_named_ops): their inputs, the slots they
-# need and the ones they take
+# need, the ones they take and the ones that must be baked
 NAMED = {
-    AXPBY: (2, {'k1'}, {'k1', 'k2'}),
-    'axpbypcz': (3, {'d'}, {'k1', 'k2', 'k3', 'd'}),
-    'requant': (1, {'d', 'lo', 'hi'}, {'d', 'lo', 'hi'}),
-    'threshold': (1, {'k', 'hi'}, {'k', 'hi'}),
+    AXPBY: (2, {'k1'}, {'k1', 'k2'}, set()),
+    'axpbypcz': (3, {'d'}, {'k1', 'k2', 'k3', 'd'}, {'d'}),
+    'requant': (1, {'d', 'lo', 'hi'}, {'d', 'lo', 'hi'}, set()),
+    'threshold': (1, {'k', 'hi'}, {'k', 'hi'}, {'hi'}),
+    'iexp': (2, {'k1', 'k2', 'k3'}, {'k1', 'k2', 'k3'}, {'k1', 'k2', 'k3'}),
+    'recip': (1, {'k'}, {'k'}, set()),
+    'qmul': (2, {'d', 'lo', 'hi'}, {'d', 'lo', 'hi'}, set()),
+    'rqadd': (2, {'d', 'lo', 'hi'}, {'d', 'lo', 'hi'}, set()),
 }
 
 
@@ -1079,9 +1092,14 @@ def _unit(node: _Node) -> Unit:
     if op is not None and op not in OPS and not (op in NAMED and datapath == 'SimdLanes'):
         raise CfgTypeError(node.file, params.where('op'), f'{op!r}, not an op ({", ".join(OPS)}; '
                            f'SimdLanes\' {", ".join(NAMED)})')
-    if facts.only_op is not None and op != facts.only_op:
+    if facts.ops is not None and (op or 'add') not in facts.ops:
         raise CfgTargetError(node.file, params.where('op'),
-            f'{op!r}: {datapath} {facts.only_op}s; a fold of another op is not modelled')
+            f'{op!r}: {datapath} folds with {" or ".join(facts.ops)}; a fold of another op is '
+            'not modelled')
+    stages = params.get('stages', int, 0)
+    if stages < 0 or (stages and datapath != 'SimdLanes'):
+        raise CfgTypeError(node.file, params.where('stages'),
+            f'{stages}: SimdLanes\' pipeline registers, 0 or more')
     for key in ('accumulate', 'regOut'):
         params.get(key, bool, None)
     rows = params.get('rows', int, 1)
@@ -1093,18 +1111,24 @@ def _unit(node: _Node) -> Unit:
         raise CfgTypeError(node.file, params.where('k'), f'a {datapath} unit has no constant k')
     baked = {s: params.get(s, int, None) for s in SLOTS}
     scalars = node.get('scalars', dict, {})
+    wired = NAMED[op][3] if op in NAMED else set()
     for s, dtype in scalars.items():
-        if datapath != 'SimdLanes' or s not in CSR_SLOTS or baked[s] is not None:
+        if datapath != 'SimdLanes' or s not in CSR_SLOTS or baked[s] is not None or s in wired:
             raise CfgTypeError(node.file, f'{node.where("scalars")}.{s}',
-                f'not a slot of SimdLanes a CSR holds ({", ".join(CSR_SLOTS)}) that is not baked')
+                f'not a slot of SimdLanes a CSR holds ({", ".join(CSR_SLOTS)}; {op}\'s '
+                f'{", ".join(sorted(wired)) or "none"} baked) that is not baked')
     given = {s for s in SLOTS if baked[s] is not None or s in scalars}
     takes = NAMED[op][2] if op in NAMED else {'k'}
     for s in sorted(given - takes, key=SLOTS.index):
-        owners = "'s and ".join(o for o, (_, _, t) in NAMED.items() if s in t)
-        raise CfgTypeError(node.file, params.where(s), f'{s} is {owners}\'s, not {op}\'s')
+        owners = [f"{o}'s" for o, (_, _, t, _) in NAMED.items() if s in t]
+        said = owners[0] if len(owners) == 1 else ', '.join(owners[:-1]) + ' and ' + owners[-1]
+        raise CfgTypeError(node.file, params.where(s), f'{s} is {said}, not {op}\'s')
     for s in sorted(NAMED[op][1] - given if op in NAMED else (), key=SLOTS.index):
         raise CfgKeyError(node.file, params.where(s), f'missing: {op} takes {s}, baked in params'
-                          + (' or read from its CSR (scalars)' if s in CSR_SLOTS else ''))
+                          + (' or read from its CSR (scalars)' if s not in wired else ''))
+    if op == 'iexp' and baked['k1'] is not None and baked['k1'] < 1:
+        raise CfgTypeError(node.file, params.where('k1'),
+            f'{baked["k1"]}: iexp divides by k1, which must be 1 or more')
     d = baked['d']
     if d is not None and (d < 1 or d & (d - 1)):
         raise CfgTypeError(node.file, params.where('d'),

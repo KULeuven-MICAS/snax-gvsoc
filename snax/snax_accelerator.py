@@ -189,6 +189,8 @@ def group_units(accelerator, group) -> tuple:
             'op': u.params.get('op', 'add'),
             'accumulate': bool(u.params.get('accumulate', True)),
             'reg_out': bool(u.params.get('regOut', False)),
+            # a pipelined SimdLanes' registers, its latency (absent at 0)
+            **({'stages': u.params['stages']} if u.params.get('stages') else {}),
             **{s: str(u.params[s]) if s in u.params else '' for s in SLOTS},
             'scalars': [[s, len(scalar_csrs(s, dtype))] for s, dtype in u.scalars.items()],
             'latency': u.latency, 'ii': u.ii, 'span': u.span, 't': t,
