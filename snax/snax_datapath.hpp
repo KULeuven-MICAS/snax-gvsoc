@@ -224,7 +224,7 @@ public:
 
     void eval(const std::vector<const uint64_t *> &in, const SnaxEnables &) override
     {
-        // NB (D221): pipelined, the output is the last stage's register; this cycle's result
+        // NB (D227): pipelined, the output is the last stage's register; this cycle's result
         // goes into the first on adv
         if (!this->regs.empty())
         {
@@ -262,7 +262,7 @@ public:
         }
         else if (slot == "d" && this->p.d_csr)
         {
-            // NB (D222): d's CSR holds d, a power of two: the lanes shift by its trailing zeros
+            // NB (D228): d's CSR holds d, a power of two: the lanes shift by its trailing zeros
             this->shift = snax_trailing_zeros(this->p.op_type, bits);
         }
         else if (slot == "lo" && this->p.lo_csr)
@@ -312,7 +312,7 @@ private:
                     in[1], p.k1, p.k2, p.k3, out);
                 return;
             case SNAX_OP_RECIP:
-                // NB (D221): k at the firing for the whole result, where the RTL's divider reads
+                // NB (D227): k at the firing for the whole result, where the RTL's divider reads
                 // k's pin in every stage: a slot's CSR holds still while results are in flight
                 // (the shell holds CSR writes while the group is busy)
                 snax_op_recip(p.lanes, p.in_types[0], p.op_type, p.out_type, in[0], p.k, out);
