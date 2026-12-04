@@ -722,6 +722,16 @@ def main():
               data=dot_data(seed, j, t, 1))
     write("dot4_jobs0", "dot 4, JOBS 0: the empty run, ignored; busy never rises", u4, [0], 0,
           [2, 1], comment=["the shell ends it in its own cycle (tests/snax/shell)"])
+    # a pipelined SimdLanes (stages 4, a recip's divider): its four registers move with its
+    # valid bits and hold while its head has no room, the writer not ready in cycles 7 to 9
+    piped = [("mul", "SimdLanes", 4, 1, 2), ("sum", "TreeAccumulate", 1, 1, 0)]
+    for depth, seed in ((0, 7), (1, 8)):
+        link = "a buffer of depth 1" if depth else "a wire"
+        write(f"pipe_l4_d{depth}_backpressure", f"dot 3's shape with mul at L 4 (SimdLanes, "
+              f"stages 4) -> {link} -> sum (T 2), JOBS 3, the writer not ready in cycles 7 to 9",
+              piped, [depth], 3, [1, 2], ready=lambda c: 0 if 7 <= c <= 9 else 1,
+              comment=[f"random int64 data (numpy seed {seed}); each job's sum of a * b"],
+              data=dot_data(seed, 3, 2, W))
     seed_cases()
     pack_cases()
     slice_cases()

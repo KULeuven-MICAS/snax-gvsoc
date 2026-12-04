@@ -74,6 +74,7 @@ The rule is stepped only in busy cycles, each unit's outer valids ANDed, a seed'
 | `dot6_input_gap` | dot 6, T = 4, JOBS 2, reader a without a beat for a cycle: stall_in |
 | `dot5_w1_j2`, `dot6_w1_j2` | dot 5 and dot 6 at W = 1, T = 4, JOBS 2: SerialAccumulate at span 1, which reads (and fires) once per beat; random int64 data (numpy, seeded) and each job's sum from numpy |
 | `dot4_jobs0` | dot 4 with JOBS 0: the empty run, ignored, busy never rises |
+| `pipe_l4_d0_backpressure`, `pipe_l4_d1_backpressure` | dot 3's shape with mul a SimdLanes of 4 stages (L 4, a recip's divider) -> a wire or a buffer of depth 1 -> sum (TreeAccumulate, T 2), JOBS 3, the writer not ready in cycles 7 to 9: mul's pipeline freezes whole behind the held sum, its registers moving only with its valid bits (pin adv); random int64 data checked as the dot cases |
 | `seed_none`, `seed_first`, `seed_both` | the fold's seed: acc (TreeAccumulate, T 2) -> wire -> sum (TreeAccumulate, T 2), JOBS 2, neither, the first or both seeded, every seed there from the start: the same cycles all three (gen.py checks it) |
 | `seed_late` | matvec_acc_v1's sum alone (TreeAccumulate, T 4, JOBS 2), its seed missing in cycles 1 to 3 and 8 to 9: each job's first beat waits for it (stall_in), the job's other beats do not |
 | `pack_d<D>_j<J>` | sum (TreeAccumulate, T 2) alone, its result packed D = 2, 4, 8 to a word (int32, int16, int8 results), JOBS 1 (one short word), 9 (a short last word) and 10 (whole words at D 2) |
@@ -127,4 +128,4 @@ Their busy cycles E - s, as snax-forge's contract gives them (its Cycles table, 
 
     tests/snax/group/run.sh
 
-It prints `PASS` per case (`, data` where the dot product, the seeded Mac's sums, a fork case's q and s or a bank's rows, r held a row and each row's seed beat when seeded, or a copy case's pushes, are checked too) and ends with `90 passed, 0 failed`.
+It prints `PASS` per case (`, data` where the dot product, the seeded Mac's sums, a fork case's q and s or a bank's rows, r held a row and each row's seed beat when seeded, or a copy case's pushes, are checked too) and ends with `92 passed, 0 failed`.

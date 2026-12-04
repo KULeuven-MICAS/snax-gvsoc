@@ -665,6 +665,8 @@ static std::unique_ptr<SnaxGroupDatapaths> dot_datapaths(const Case &c, const Sn
         p.in_types.assign(k == 0 ? 2 : 1, i64);
         p.lanes = c.lanes ? c.lanes : LANES;
         p.op = c.units[k].datapath == "SimdLanes" ? SNAX_OP_MUL : SNAX_OP_ADD;
+        // a SimdLanes at L > 0 pipelines its result over L registers (stages)
+        p.stages = c.units[k].datapath == "SimdLanes" ? c.units[k].cfg.latency : 0;
         std::string why;
         g->units.push_back(snax_datapath_new(c.units[k].datapath, p, &why));
         if (!g->units.back())

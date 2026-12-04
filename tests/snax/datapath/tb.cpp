@@ -194,21 +194,22 @@ static bool parse(const std::string &path, std::vector<Test> &tests)
         }
         else if (key == "step")
         {
-            // step FIRE FIRST READ LANE EN LOAD WSLOT RSLOT [ROW DRAIN] : IN0 ; IN1 ... => OUT;
-            // DRAIN, the row a bank's output shows, is the Chisel's pin: the class keeps the row
-            // its last firing wrote, the same row, so it is read and not given
+            // step FIRE FIRST READ LANE EN LOAD WSLOT RSLOT [ROW DRAIN] [ADV] : IN0 ; IN1 ...
+            // => OUT; DRAIN, the row a bank's output shows, is the Chisel's pin: the class keeps
+            // the row its last firing wrote, the same row, so it is read and not given. ADV, a
+            // pipelined SimdLanes' adv (its registers move); without it, EN gives adv
             Step s;
             size_t colon = line.find(':'), arrow = line.find("=>");
             ok = colon != std::string::npos && arrow != std::string::npos;
             std::vector<int64_t> e = ok ? numbers(line.substr(4, colon - 4))
                 : std::vector<int64_t>();
-            ok = ok && (e.size() == 8 || e.size() == 10);
+            ok = ok && e.size() >= 8 && e.size() <= 11;
             if (ok)
             {
                 s.en.fire = e[0], s.en.first = e[1], s.en.read = e[2], s.en.lane = e[3];
                 s.en.en = e[4], s.en.load = e[5], s.en.wslot = e[6], s.en.rslot = e[7];
-                s.en.adv = e[4];  // a pipelined SimdLanes' adv: the step's en
-                s.en.row = e.size() == 10 ? e[8] : 0;
+                s.en.row = e.size() >= 10 ? e[8] : 0;
+                s.en.adv = e.size() % 2 == 1 ? e.back() : e[4];
             }
             if (ok)
             {
@@ -314,11 +315,80 @@ static int run(const Test &t)
     return errors;
 }
 
+struct RegistryCase { const char *name; SnaxDatapathParams p; bool builds; int latency, span; };
+
+// The encoder's registry cases written apart from check_registry's (a cross-check): iexp two
+// inputs, k1 (not 0), k2 and k3 baked; recip one input, k baked or from its CSR; qmul and rqadd
+// two inputs, d, lo and hi baked or from their CSRs (a CSR's d is not checked when built: it
+// comes at each start); d, lo and hi from CSRs no other op's; stages any op's, its latency; the
+// folds' max
+static std::vector<RegistryCase> encoder_registry_cases()
+{
+    const SnaxType i64 = {64, true};
+    SnaxDatapathParams two, one, one_k, serial, iexp, iexp_csr, iexp_k1_0, recip, recip_no_k,
+        recip_s4, qmul, qmul_csr, qmul_no_hi, rqadd_k, add_d_csr, add_s3, stages_neg, tree_max,
+        tree_mul, serial_max;
+    two.in_types = {i64, i64};
+    one.in_types = {i64};
+    one_k.in_types = {i64};
+    one_k.has_k = true;
+    serial.in_types = {i64};
+    serial.lanes = 4;
+    iexp = two;
+    iexp.op = SNAX_OP_IEXP;
+    iexp.has_k1 = iexp.has_k2 = iexp.has_k3 = true;
+    iexp.k1 = 11;
+    iexp_csr = iexp;
+    iexp_csr.k1_csr = true;
+    iexp_k1_0 = iexp;
+    iexp_k1_0.k1 = 0;
+    recip = one_k;
+    recip.op = SNAX_OP_RECIP;
+    recip_no_k = one;
+    recip_no_k.op = SNAX_OP_RECIP;
+    recip_s4 = recip;
+    recip_s4.k_csr = true;
+    recip_s4.stages = 4;
+    qmul = two;
+    qmul.op = SNAX_OP_QMUL;
+    qmul.has_d = qmul.has_lo = qmul.has_hi = true;
+    qmul_csr = qmul;
+    qmul_csr.d_csr = qmul_csr.lo_csr = qmul_csr.hi_csr = true;
+    qmul_csr.d = 3;
+    qmul_no_hi = qmul;
+    qmul_no_hi.has_hi = false;
+    rqadd_k = qmul;
+    rqadd_k.op = SNAX_OP_RQADD;
+    rqadd_k.has_k = true;
+    add_d_csr = two;
+    add_d_csr.has_d = add_d_csr.d_csr = true;
+    add_s3 = two;
+    add_s3.stages = 3;
+    stages_neg = two;
+    stages_neg.stages = -1;
+    tree_max = one;
+    tree_max.op = SNAX_OP_MAX;
+    tree_mul = one;
+    tree_mul.op = SNAX_OP_MUL;
+    serial_max = serial;
+    serial_max.op = SNAX_OP_MAX;
+    return {
+        {"SimdLanes", iexp, true, 0, 1}, {"SimdLanes", iexp_csr, false, 0, 0},
+        {"SimdLanes", iexp_k1_0, false, 0, 0}, {"SimdLanes", recip, true, 0, 1},
+        {"SimdLanes", recip_no_k, false, 0, 0}, {"SimdLanes", recip_s4, true, 4, 1},
+        {"SimdLanes", qmul, true, 0, 1}, {"SimdLanes", qmul_csr, true, 0, 1},
+        {"SimdLanes", qmul_no_hi, false, 0, 0}, {"SimdLanes", rqadd_k, false, 0, 0},
+        {"SimdLanes", add_d_csr, false, 0, 0}, {"SimdLanes", add_s3, true, 3, 1},
+        {"SimdLanes", stages_neg, false, 0, 0}, {"TreeAccumulate", tree_max, true, 1, 1},
+        {"TreeAccumulate", tree_mul, false, 0, 0}, {"SerialAccumulate", serial_max, true, 1, 4},
+    };
+}
+
 // The registry: each catalogue name builds; the wrong shapes are refused
 static int check_registry(int *count)
 {
     const SnaxType i64 = {64, true};
-    struct Case { const char *name; SnaxDatapathParams p; bool builds; int latency, span; };
+    using Case = RegistryCase;
     SnaxDatapathParams two, one, plain, plain_bad, serial, link, one_k, two_k, axpby,
         axpby_no_k1, add_k1, mac_seed, mac_seed_bad, two_seed, plain_seed, bank, bank_seed,
         bank_plain, bank_none, xyz, xyz_two, xyz_d3, xyz_no_d, requant, requant_no_lo, requant_k,
@@ -470,6 +540,10 @@ static int check_registry(int *count)
         {"HaloLink", halo, true, 0, 1}, {"HaloLink", halo_w1, true, 0, 1},
         {"HaloLink", halo_one, false, 0, 0}, {"HaloLink", two, false, 0, 0},
     };
+    for (const Case &c : encoder_registry_cases())
+    {
+        cases.push_back(c);
+    }
     int errors = 0;
     *count = cases.size();
     for (const Case &c : cases)
