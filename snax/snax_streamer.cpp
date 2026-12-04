@@ -108,6 +108,7 @@
 #include <vector>
 #include <vp/vp.hpp>
 #include <vp/itf/io.hpp>
+#include "snax_agu.hpp"
 #include "snax_csr_block.hpp"
 #include "snax_events.hpp"
 #include "snax_props.hpp"
@@ -640,7 +641,7 @@ void SnaxStreamer::start(int64_t cycle)
         {
             for (int lane = 0; lane < mover.num_channel; lane++)
             {
-                mover.enabled[lane] = (regs[csr + lane / 32] >> (lane % 32)) & 1;
+                mover.enabled[lane] = snax_channel_on(&regs[csr], lane);
             }
         }
 
@@ -1080,13 +1081,7 @@ void SnaxStreamer::agu_push(Mover &mover)
     for (int lane = 0; lane < mover.num_channel; lane++)
     {
         // AddressGenUnit.scala: the channel index split over the spatial bounds
-        uint32_t spatial = 0;
-        uint32_t remainder = lane;
-        for (size_t j = 0; j < mover.spatial_bounds.size(); j++)
-        {
-            spatial += mover.spatial_strides[j] * (remainder % mover.spatial_bounds[j]);
-            remainder /= mover.spatial_bounds[j];
-        }
+        uint32_t spatial = snax_spatial_offset(mover.spatial_bounds, mover.spatial_strides, lane);
         uint32_t addr = (mover.ptr + temporal + spatial) & this->addr_mask;
         this->channel(mover, lane).addrs.push_back(addr);
         this->channel(mover, lane).addr_beats.push_back(mover.beats);

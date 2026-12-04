@@ -1,0 +1,242 @@
+[
+ {
+  "mark": 1,
+  "kind": "dma_in",
+  "label": "dma load_x"
+ },
+ {
+  "mark": 2,
+  "kind": "dma_in",
+  "label": "dma load_w0"
+ },
+ {
+  "mark": 3,
+  "kind": "dma_in",
+  "label": "dma load_b0"
+ },
+ {
+  "mark": 4,
+  "kind": "dma_in",
+  "label": "dma load_pa"
+ },
+ {
+  "mark": 5,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 6,
+  "kind": "acc_config",
+  "label": "acc config conv"
+ },
+ {
+  "mark": 7,
+  "kind": "run",
+  "label": "run conv"
+ },
+ {
+  "mark": 8,
+  "kind": "dma_in",
+  "label": "dma load_wd"
+ },
+ {
+  "mark": 9,
+  "kind": "dma_in",
+  "label": "dma load_bd"
+ },
+ {
+  "mark": 10,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 11,
+  "kind": "acc_config",
+  "label": "acc config dw1"
+ },
+ {
+  "mark": 12,
+  "kind": "run",
+  "label": "run dw1"
+ },
+ {
+  "mark": 13,
+  "kind": "dma_in",
+  "label": "dma load_wp"
+ },
+ {
+  "mark": 14,
+  "kind": "dma_in",
+  "label": "dma load_bp"
+ },
+ {
+  "mark": 15,
+  "kind": "dma_in",
+  "label": "dma load_pb"
+ },
+ {
+  "mark": 16,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 17,
+  "kind": "acc_config",
+  "label": "acc config pw1"
+ },
+ {
+  "mark": 18,
+  "kind": "run",
+  "label": "run pw1"
+ },
+ {
+  "mark": 19,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 20,
+  "kind": "acc_config",
+  "label": "acc config dw1"
+ },
+ {
+  "mark": 21,
+  "kind": "run",
+  "label": "run dw1"
+ },
+ {
+  "mark": 22,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 23,
+  "kind": "acc_config",
+  "label": "acc config pw1"
+ },
+ {
+  "mark": 24,
+  "kind": "run",
+  "label": "run pw1"
+ },
+ {
+  "mark": 25,
+  "kind": "dma_out",
+  "label": "dma store_pa"
+ },
+ {
+  "mark": 26,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 27,
+  "kind": "acc_config",
+  "label": "acc config dw1"
+ },
+ {
+  "mark": 28,
+  "kind": "run",
+  "label": "run dw1"
+ },
+ {
+  "mark": 29,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 30,
+  "kind": "acc_config",
+  "label": "acc config pw1"
+ },
+ {
+  "mark": 31,
+  "kind": "run",
+  "label": "run pw1"
+ },
+ {
+  "mark": 32,
+  "kind": "dma_out",
+  "label": "dma store_pb"
+ },
+ {
+  "mark": 33,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 34,
+  "kind": "acc_config",
+  "label": "acc config dw1"
+ },
+ {
+  "mark": 35,
+  "kind": "run",
+  "label": "run dw1"
+ },
+ {
+  "mark": 36,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 37,
+  "kind": "acc_config",
+  "label": "acc config pw1"
+ },
+ {
+  "mark": 38,
+  "kind": "run",
+  "label": "run pw1"
+ },
+ {
+  "mark": 39,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 40,
+  "kind": "acc_config",
+  "label": "acc config pool"
+ },
+ {
+  "mark": 41,
+  "kind": "run",
+  "label": "run pool"
+ },
+ {
+  "mark": 42,
+  "kind": "dma_in",
+  "label": "dma load_wf"
+ },
+ {
+  "mark": 43,
+  "kind": "dma_in",
+  "label": "dma load_bf"
+ },
+ {
+  "mark": 44,
+  "kind": "streamer_config",
+  "label": "streamer config kws"
+ },
+ {
+  "mark": 45,
+  "kind": "acc_config",
+  "label": "acc config fc"
+ },
+ {
+  "mark": 46,
+  "kind": "run",
+  "label": "run fc"
+ },
+ {
+  "mark": 47,
+  "kind": "dma_out",
+  "label": "dma store_out"
+ },
+ {
+  "mark": 48,
+  "kind": "check",
+  "label": "check"
+ }
+]

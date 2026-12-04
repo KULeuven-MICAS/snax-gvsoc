@@ -1,0 +1,26 @@
+{
+ "design": "conv2d_int_v1",
+ "design_point": "out/design/conv2d_int_v1/design_point.json",
+ "symbols": {"CI": 1, "CO": 16, "H": 3, "W": 2},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_conv2d_int_v1_streamer_conv.hjson", "accelerator.json", "include/streamer_conv_csr_addr_map.h", "include/conv_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0/group_conv",
+ "csrs": {
+  "streamers": [{"name": "conv", "first": 960, "last": 1010, "trace": "snax_acc0/streamer_conv"}],
+  "accelerator": {
+   "CONV_RW_START": 1011,
+   "CONV_RW_JOBS": 1012,
+   "CONV_RW_MAC_JOB_BEATS": 1013,
+   "CONV_RO_STATUS": 1014,
+   "CONV_RO_BUSY_COUNTER": 1015
+  }
+ },
+ "tasks": [
+  {
+   "name": "kernel_conv2d_int_conv2d_int_33_conv",
+   "beats": 240,
+   "csrs": {"JOBS": 6, "MAC_JOB_BEATS": 40}
+  }
+ ]
+}

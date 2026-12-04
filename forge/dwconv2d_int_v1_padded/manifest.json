@@ -1,0 +1,19 @@
+{
+ "design": "dwconv2d_int_v1",
+ "design_point": "out/design/dwconv2d_int_v1_padded/design_point.json",
+ "symbols": {"C": 16, "H": 4, "W": 5},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_dwconv2d_int_v1_streamer_dw.hjson", "accelerator.json", "include/streamer_dw_csr_addr_map.h", "include/dw_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0/group_dw",
+ "csrs": {
+  "streamers": [{"name": "dw", "first": 960, "last": 1002, "trace": "snax_acc0/streamer_dw"}],
+  "accelerator": {
+   "DW_RW_START": 1003,
+   "DW_RW_JOBS": 1004,
+   "DW_RO_STATUS": 1005,
+   "DW_RO_BUSY_COUNTER": 1006
+  }
+ },
+ "tasks": [{"name": "kernel_dwconv2d_int_dwconv2d_int_27_dw", "beats": 40, "csrs": {"JOBS": 40}}]
+}

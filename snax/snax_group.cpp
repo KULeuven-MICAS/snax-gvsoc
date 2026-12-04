@@ -619,6 +619,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             this->scalar_words += words;
         }
         std::string why;
+        p.copy = !copies.empty();
         std::unique_ptr<SnaxDatapath> dp = snax_datapath_new(datapath, p, &why);
         if (!dp)
         {
