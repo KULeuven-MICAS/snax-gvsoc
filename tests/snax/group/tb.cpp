@@ -41,6 +41,9 @@
 // again from its own reader or through a fork buffer) runs its datapaths on
 // 4 lanes of int8 A and x: each t from the sum against its row of A x, each
 // bank row against y = A^T t, t broadcast from the link's hold register.
+// A dot case whose head holds b without a bank (hold_beats H) takes b on the
+// rule's take and keeps it for H firings, one value to all lanes: its data b
+// has one value a take, each job's sum over a * its b.
 // A forkbuf line is a fork link (the case's occupancy columns after the
 // links'); a unit's inputs are its outer ones but its seed, its fork links',
 // its links' in line order (a join's), then its seed. A halo line is a halo
@@ -78,6 +81,7 @@ struct UnitLine
     int inputs = 0;     // outer inputs
     bool seed = false;  // the last of them is a fold's seed, one beat per job
     std::vector<int> hold;  // the held ones among them
+    uint32_t hold_beats = 1;    // without a bank: its HOLD_BEATS H (cfg.hold_beats)
 };
 
 struct CycleLine
@@ -301,7 +305,8 @@ static bool parse(const std::string &path, Case &c)
         }
         else if (key == "unit")
         {
-            // unit NAME DATAPATH latency L ii N span S t T inputs I [seed 1] [rows R] [hold J]...
+            // unit NAME DATAPATH latency L ii N span S t T inputs I [seed 1] [rows R]
+            // [hold_beats H] [hold J]...
             UnitLine u;
             std::string k1, k2, k3, k4, k5, k6;
             ok = (bool)(ss >> u.name >> u.datapath >> k1 >> u.cfg.latency >> k2 >> u.cfg.ii >> k3
@@ -327,6 +332,12 @@ static bool parse(const std::string &path, Case &c)
                     u.hold.push_back(x);
                     ok = ok && x >= 0 && x < u.inputs;
                 }
+                else if (k6 == "hold_beats")
+                {
+                    u.hold_beats = x;
+                    u.cfg.hold_beats = true;
+                    ok = ok && x >= 1;
+                }
                 else
                 {
                     ok = false;
@@ -335,7 +346,7 @@ static bool parse(const std::string &path, Case &c)
             u.seed = seeded;
             u.cfg.seeded = seeded;
             u.cfg.held = !u.hold.empty();
-            ok = ok && (u.hold.empty() || u.cfg.rows > 1);
+            ok = ok && (u.hold.empty() || u.cfg.rows > 1 || u.cfg.hold_beats);
             for (int j : u.hold)
             {
                 ok = ok && !(u.seed && j == u.inputs - 1);
@@ -630,8 +641,12 @@ static bool parse(const std::string &path, Case &c)
             nb_out);
         return false;
     }
+    // a head with b held for H firings has one b a take (H beats of a)
+    size_t per_b = c.units.empty() || !c.units[0].cfg.hold_beats ? 1
+        : (size_t)c.units[0].hold_beats;
     if ((c.lanes || !c.a.empty() || !c.b.empty() || !c.sums.empty()) &&
-        (!c.lanes || c.a.size() != c.b.size() || c.a.size() % c.lanes || c.sums.size() != c.jobs[0]))
+        (!c.lanes || c.a.size() != c.b.size() * per_b * (per_b > 1 ? c.lanes : 1) ||
+         c.a.size() % c.lanes || c.sums.size() != c.jobs[0]))
     {
         fprintf(stderr, "%s: lanes, data a, data b and sums do not fit (a JOBS of sums)\n",
             path.c_str());
@@ -1257,11 +1272,12 @@ static std::string configure(const Case &c, SnaxGroupRule &rule)
 static int run(const Case &c)
 {
     SnaxGroupRule rule;
-    std::vector<uint32_t> ts, rows_of;
+    std::vector<uint32_t> ts, rows_of, hold_of;
     for (const UnitLine &u : c.units)
     {
         ts.push_back(u.t);
         rows_of.push_back(u.cfg.rows);
+        hold_of.push_back(u.hold_beats);
     }
     std::string refused = configure(c, rule);
     if (!refused.empty())
@@ -1295,6 +1311,10 @@ static int run(const Case &c)
     std::vector<int64_t> job_sum(LANES, 0);
     std::vector<std::vector<int64_t>> job_sums;
     int head_fired = 0, pushed = 0;
+    // a head that holds b without a bank: the b it took last and the takes so far
+    const bool b_held = !c.units.empty() && c.units[0].cfg.hold_beats;
+    uint64_t b_kept = 0;
+    size_t b_takes = 0;
     // Each job's sum: the head fires n / JOBS beats a job
     uint32_t per_job = jobs && ts.size() > 1 ? ts[0] * ts[1] : 0;
     const int lanes = c.lanes ? c.lanes : LANES;
@@ -1354,7 +1374,7 @@ static int run(const Case &c)
         };
         if (cycle == c.start_cycle)
         {
-            SnaxGroupRule::Start answer = rule.start(cycle, c.jobs, ts, rows_of);
+            SnaxGroupRule::Start answer = rule.start(cycle, c.jobs, ts, rows_of, hold_of);
             if (answer == SnaxGroupRule::TAKEN)
             {
                 run_busy = 0;
@@ -1468,6 +1488,13 @@ static int run(const Case &c)
             if (data)
             {
                 std::vector<uint64_t> a(lanes), bb(lanes);
+                // NB (D225): a held b is taken on the rule's take, the kept one used on the
+                // other firings, one lane to all
+                if (b_held && step.units[0].take)
+                {
+                    b_kept = b_takes < c.b.size() ? (uint64_t)c.b[b_takes] : 0;
+                    b_takes++;
+                }
                 for (int lane = 0; lane < lanes; lane++)
                 {
                     size_t i = (size_t)head_fired * lanes + lane;
@@ -1475,7 +1502,7 @@ static int run(const Case &c)
                     {
                         // past the last beat the head does not fire: any words
                         a[lane] = i < c.a.size() ? (uint64_t)c.a[i] : 0;
-                        bb[lane] = i < c.b.size() ? (uint64_t)c.b[i] : 0;
+                        bb[lane] = b_held ? b_kept : i < c.b.size() ? (uint64_t)c.b[i] : 0;
                     }
                     else
                     {

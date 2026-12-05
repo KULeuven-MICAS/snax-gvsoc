@@ -32,7 +32,9 @@ class SnaxGroup(gvsoc.systree.Component):
         (a copied unit's levels' counts, outermost first: a datapath per copy in
         lockstep), beats (per input its beat map, its copy strides then its lane
         stride, [] for one a link feeds) and out_beat (its output's), hold
-        (per input, read once a bank row and kept), carry (its seed
+        (per input, read once a bank row and kept, or every HOLD_BEATS
+        firings), hold_beats (optional: a unit without a bank that holds,
+        its HOLD_BEATS a start's word after its scalars'), carry (its seed
         carried), k (SimdLanes' constant at one stream, decimal;
         "" at two), k1 and k2 (axpby's baked, decimal; "" when not baked),
         scalars (the slots read from CSRs, each [slot, words], in CSR order:

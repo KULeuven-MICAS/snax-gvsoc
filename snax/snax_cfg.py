@@ -106,7 +106,9 @@ accelerator.json, what the standard composite
                               a bank's, of the bits of rows, CARRY, a carried
                               seed's, of JOBS' width, then per scalar K1, or
                               K1_LO and K1_HI at 64 bits, its pin the slot, its
-                              width the type's bits, 32 a word); copies (a
+                              width the type's bits, 32 a word, then
+                              HOLD_BEATS, a holding unit's without a bank,
+                              of JOBS' width); copies (a
                               copied unit's levels' counts, outermost first:
                               that many datapaths in lockstep), and on
                               each of its ports beat {copies, lane}: lane l of
@@ -160,7 +162,8 @@ broadcast (gen.fork; never beside shared movers, gen.share), the
 codes snax-forge's reader gives; each outer port's words per beat (lanes *
 its dtype's bits / 64) are its mover's num_channel (a fold's one-lane output:
 1); a held input (``hold``) is a broadcast input of a bank (outer, or a held link's), read
-once a row, and a carried seed (``carry``) a seed, 0 before CARRY jobs
+once a row, or an outer broadcast input of a unit without a bank with HOLD_BEATS, read once
+every HOLD_BEATS firings, and a carried seed (``carry``) a seed, 0 before CARRY jobs
 (gen.args, gen.hold, gen.seed); a group's units are copied alike (gen.group), a
 halo's unit not at all (CfgTargetError, not modelled yet); an outer output with d_out fills one
 word with d_out results, on one channel, through SnaxGroup's packer; an outer input with d_in takes one
@@ -330,8 +333,9 @@ def jobs_names(sinks: list) -> list:
     JOBS_<SINK> for each of several (snax-forge's design/streamers.py's jobs_csr)."""
     return ['JOBS'] if len(sinks) == 1 else [f'JOBS_{s.upper()}' for s in sinks]
 # The unit CSRs modelled: a fold's JOB_BEATS, a bank's ROWS, a carried seed's CARRY, then its
-# scalars' (scalar_csrs)
-UNIT_RW = ('JOB_BEATS', 'ROWS', 'CARRY')
+# scalars' (scalar_csrs), then a holding unit's HOLD_BEATS (one without a bank, D225)
+UNIT_RW = ('JOB_BEATS', 'ROWS', 'CARRY', 'HOLD_BEATS')
+HOLD_BEATS = 'HOLD_BEATS'
 # The op names (snax_types.hpp's snax_op_names), and SimdLanes' axpby
 OPS = ('add', 'sub', 'mul', 'and', 'or', 'xor', 'min', 'max')
 AXPBY = 'axpby'
@@ -524,7 +528,7 @@ class Port:
     """A unit's BRM port: the datapath's port, its dtype (NumPy's name), its lanes, its
     direction (in or out) and, on an outer output a packer feeds, d_out, on an outer input a
     slicer feeds, d_in; ``broadcast`` on an outer input whose reader gives one lane to all of
-    them; ``hold`` on one read once a bank row and kept; ``carry`` on a seed that is its unit's
+    them; ``hold`` on one read once a bank row (or HOLD_BEATS firings) and kept; ``carry`` on a seed that is its unit's
     own output, 0 before CARRY jobs."""
 
     port: str
@@ -1153,7 +1157,11 @@ def _unit(node: _Node) -> Unit:
             raise CfgTypeError(node.file, f'{node.where("scalars")}.{s}',
                 f'{dtype!r}: a scalar is at the opType, {op_type}')
     csrs = [_csr(c) for c in node.nodes('csrs')]
-    own = [c for c in csrs if c.pin is None]
+    holds = bool(csrs) and csrs[-1].name == HOLD_BEATS and csrs[-1].pin is None
+    own = [c for c in csrs[:len(csrs) - holds] if c.pin is None]
+    if HOLD_BEATS in [c.name for c in csrs[:len(csrs) - holds]]:
+        raise CfgSlotError(node.file, node.where('csrs'),
+            f'{[c.name for c in csrs]}: HOLD_BEATS is a unit\'s last CSR, after its scalars\'')
     for i, c in enumerate(csrs):
         if c.access != 'rw' or (c.pin is None and c.name not in UNIT_RW):
             raise CfgTargetError(node.file, f'{node.where("csrs")}[{i}]',
@@ -1216,10 +1224,15 @@ def _unit(node: _Node) -> Unit:
             'gen.seed: a carried port is a fold\'s seed, its unit\'s own output: carry only '
             'the seed')
     for key, x in unit_ports.items():
-        if x.hold and (rows == 1 or not x.broadcast or key == SEED):
+        if x.hold and ((rows == 1 and not holds) or not x.broadcast or key == SEED):
             raise CfgTargetError(node.file, f'{node.where("ports")}.{key}',
-                f'gen.hold: port {key} is held for a bank row but is not a broadcast input of a '
-                'bank; a held input is one lane for all for now')
+                f'gen.hold: port {key} is held but is not a broadcast input of a bank, or of a '
+                'unit with HOLD_BEATS; a held input is one lane for all for now')
+    if holds and (rows > 1 or not any(x.hold for x in unit_ports.values())):
+        raise CfgSlotError(node.file, node.where('csrs'),
+            f'HOLD_BEATS: the unit has {rows} row(s) and held ports '
+            f'{[k for k, x in unit_ports.items() if x.hold]}; HOLD_BEATS is a unit\'s without a '
+            'bank that holds an input')
     lanes = next(iter(unit_ports.values())).lanes
     if SEED in unit_ports:
         seed = unit_ports[SEED]
@@ -1301,6 +1314,10 @@ def _group(node: _Node) -> Group:
             if c.name == 'CARRY' and c.width != jobs_width:
                 raise CfgSlotError(node.file, f'{node.where("units")}[{k}].csrs',
                     f'CARRY: width {c.width}; it counts jobs, as JOBS ({jobs_width} bits)')
+            if c.name == HOLD_BEATS and c.width != jobs_width:
+                raise CfgSlotError(node.file, f'{node.where("units")}[{k}].csrs',
+                    f'HOLD_BEATS: width {c.width}; it counts firings, as JOBS ({jobs_width} '
+                    'bits)')
     return Group(name=node.get('name', str), csrs=csrs, units=units, links=links,
                  fork_links=fork_links, halos=[_halo(h) for h in node.nodes('halos', [])])
 
@@ -1514,6 +1531,10 @@ def _check_links(node: _Node, acc: Accelerator):
             if b[0].hold and k.depth < 1:
                 fail('groups', f'{what}: depth {k.depth} into {k.to}, held for a bank row; a '
                      'held link is a buffer, depth 1 or more')
+            dst = acc.unit(k.to.split('.', 1)[0])
+            if b[0].hold and dst.params.get('rows', 1) == 1:
+                fail('groups', f'{what}: into {k.to}, held, but {dst.name} has no bank; a unit '
+                     'without one (HOLD_BEATS) holds only outer inputs, read by their reader')
             for end in (k.from_, k.to):
                 if end in linked:
                     fail('groups', f'gen.link_port: group {g.name}\'s link {k.name}: port {end} '

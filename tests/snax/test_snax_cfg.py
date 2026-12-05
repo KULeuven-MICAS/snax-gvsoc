@@ -1327,11 +1327,11 @@ class Bank(unittest.TestCase):
         self.fails(snax_cfg.CfgSlotError, "a unit's own CSRs are ['JOB_BEATS']")
 
     def test_gen_hold(self):
-        """A hold on a unit without a bank, on an input that is not a broadcast, on an
-        output."""
+        """A hold on a unit without a bank or HOLD_BEATS, on an input that is not a broadcast,
+        on an output."""
         self.unit("mul")["ports"]["b"]["hold"] = True
-        self.fails(snax_cfg.CfgTargetError, "gen.hold: port b is held for a bank row but is not "
-                   "a broadcast input of a bank")
+        self.fails(snax_cfg.CfgTargetError, "gen.hold: port b is held but is not a broadcast "
+                   "input of a bank, or of a unit with HOLD_BEATS")
         self.acc = acc_json(BICG4)
         self.unit("mac")["ports"]["a"]["hold"] = True
         self.fails(snax_cfg.CfgTargetError, "gen.hold: port a is held")

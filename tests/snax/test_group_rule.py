@@ -237,7 +237,7 @@ class Bank(unittest.TestCase):
 
     def test_refused(self):
         for kw, text in (({"rows": 0}, "a bank has one row or more"),
-                         ({"rows": 1, "hold": [1]}, "it has no bank"),
+                         ({"rows": 1, "hold": [1]}, "neither a bank nor hold_beats"),
                          ({"rows": 2, "hold": [2]}, "not an outer input of its own")):
             with self.subTest(**kw), self.assertRaisesRegex(GroupError, text):
                 GroupRule([dict(unit("mac", L=1), **kw)], [])
@@ -246,6 +246,36 @@ class Bank(unittest.TestCase):
                       [link("mac", "sum")])
         with self.assertRaisesRegex(GroupError, "T 5 is not a multiple of its 2 rows"):
             self.mac().run(1, [5], lambda c: (1, 1), lambda c: 1, 4)
+
+
+class HoldBeats(unittest.TestCase):
+    """A unit without a bank that holds (hold_beats H): exp (SimdLanes, b held) -> a wire -> sum
+    (TreeAccumulate, T = H), as the hold_beats_* group cases."""
+
+    def group(self, **exp):
+        return GroupRule([dict(unit("exp"), **exp), unit("sum", L=1, inputs=0)],
+                         [link("exp", "sum")])
+
+    def test_b_is_needed_only_every_h_firings(self):
+        """b's valid low on every firing but each row's first costs no cycle."""
+        h, jobs = 4, 3
+        rule = self.group(hold_beats=h, hold=[1])
+        full, _ = rule.run(jobs, [1, h], lambda c: (1, 1), lambda c: 1, 64)
+        firing = [c for c, r in enumerate(full) if r[2][0][0]]
+        rule = self.group(hold_beats=h, hold=[1])
+        sparse, end = rule.run(jobs, [1, h], lambda c: (1, int(c in firing[::h])),
+                               lambda c: 1, 64)  # fmt: skip
+        self.assertEqual(totals(sparse), totals(full))
+        self.assertEqual(sum(r[2][0][0] for r in sparse), jobs * h)
+
+    def test_refused(self):
+        with self.assertRaisesRegex(GroupError, "neither a bank nor hold_beats"):
+            self.group(hold=[1])
+        with self.assertRaisesRegex(GroupError, "hold_beats 2, rows 2"):
+            GroupRule([dict(unit("mac", L=1), rows=2, hold_beats=2, hold=[1])], [])
+        with self.assertRaisesRegex(GroupError, "a held link is a buffer into a bank"):
+            GroupRule([unit("a", inputs=1), dict(unit("b", inputs=1), hold_beats=2)],
+                      [dict(link("a", "b", 1, 1), hold=True)])
 
 
 class Atax(unittest.TestCase):
