@@ -24,9 +24,10 @@
 // the low bits. The enables (SnaxEnables) come from the control model per cycle:
 // fire (a beat taken from every input), first (the job's first beat, d = 0),
 // read and lane (a SerialAccumulate reading lane `lane` in place), en (a
-// plain Mac's output register, regOut), row (a banked Mac's row), load,
-// wslot and rslot (a LinkBuffer's write enable and its ring's write and read
-// slots).
+// plain Mac's output register, regOut), adv (a pipelined SimdLanes' stages:
+// the unit is not frozen, so its pipeline moves), row (a banked Mac's row),
+// load, wslot and rslot (a LinkBuffer's write enable and its ring's write and
+// read slots).
 //
 //   SimdLanes(inTypes, opType, outType, lanes, op[, k])   L 0: per lane
 //       a op b at opType, cast to outType (snax_op_elementwise_at); with one
@@ -36,14 +37,23 @@
 //       (k1 * a + k2 * b + k3 * c) // d, an unset k the input itself
 //       (snax_op_axpbypcz); at requant, one input, min(max(a // d, lo), hi)
 //       (snax_op_requant); at threshold, one input, hi where a - k + 1 at
-//       opType is at least 1, else 0 (snax_op_threshold); d a power of two,
-//       a shift. A slot read from its CSR (k at one stream, k1, k2, k3)
-//       takes its value at each start (set_scalar), as the shell sends it
-//   TreeAccumulate(inType, outType, lanes, add[, seed])   L 1, pins fire,
-//       first: on fire acc <- first ? tree(x) : acc + tree(x), the lanes cast to
-//       outType first (snax_op_fold); the output, one word, is acc. Seeded (a
-//       second input, the seed: one element of its type in one word, read
-//       once per job), the first firing starts from it: acc <- seed + tree(x)
+//       opType is at least 1, else 0 (snax_op_threshold); at iexp, two
+//       inputs, I-BERT's exp of a - b, k1, k2 and k3 baked (snax_op_iexp); at
+//       recip, one input, k // a floored, 0 where a is 0 (snax_op_recip); at
+//       qmul and rqadd, two inputs, min(max(a * b // d, lo), hi) and
+//       min(max(a // d + b, lo), hi) (snax_op_qmul_rqadd); d a power of two,
+//       a shift. A slot read from its CSR (k at one stream, k1, k2, k3;
+//       requant's, qmul's and rqadd's d, lo and hi, d shifting by its trailing
+//       zeros) takes its value at each start (set_scalar), as the shell sends
+//       it. With stages S > 0 (its latency) the result goes through S
+//       registers that move on adv, as the RTL's; recip's divider is
+//       pipelined inside them there, the same values here
+//   TreeAccumulate(inType, outType, lanes, op[, seed])   L 1, pins fire,
+//       first: on fire acc <- first ? tree(x) : op(acc, tree(x)), op add or
+//       max, the lanes cast to outType first (snax_op_fold); the output, one
+//       word, is acc. Seeded (a second input, the seed: one element of its type
+//       in one word, read once per job), the first firing starts from it:
+//       acc <- op(seed, tree(x))
 //   Mac(inTypes, opType, outType, lanes, accumulate, regOut[, seed])   per
 //       lane p = cast_out(cast_op(a) * cast_op(b)); with accumulate, L 1, pins
 //       fire and first: on fire s <- first ? p : s + p at outType, the output
@@ -59,12 +69,13 @@
 //       x = cast_out(a); on fire s <- first ? x : s + x at outType, the output
 //       s (Mac's accumulating form without the product; rowsum 2's W rows on
 //       W lanes)
-//   SerialAccumulate(inType, outType, lanes[, seed])   span = lanes, L 1
+//   SerialAccumulate(inType, outType, lanes, op[, seed])   span = lanes, L 1
 //       after the last lane, pins read, lane, first: on read acc <- (first and
-//       lane = 0) ? cast_out(x_lane) : acc + cast_out(x_lane); the output, one
-//       word, is acc. Seeded (a second input, as TreeAccumulate's), the job's
-//       first firing (its first beat's last lane, pin fire, when the control
-//       takes the seed) adds the seed too: the job's sum is seed + its lanes
+//       lane = 0) ? cast_out(x_lane) : op(acc, cast_out(x_lane)), op add or
+//       max; the output, one word, is acc. Seeded (a second input, as
+//       TreeAccumulate's), the job's first firing (its first beat's last lane,
+//       pin fire, when the control takes the seed) folds the seed in too: the
+//       job's result is op over the seed and its lanes
 //   LinkBuffer(depth, lanes, dtype)   D slots of one beat, L 1: the output is
 //       slot rslot, and on load slot wslot takes the input; the occupancy and
 //       the slots are the control model's
@@ -103,6 +114,7 @@ struct SnaxEnables
     int lane = 0;
     int row = 0;
     bool en = false;
+    bool adv = false;
     bool load = false;
     int wslot = 0;
     int rslot = 0;
@@ -135,12 +147,16 @@ struct SnaxDatapathParams
     bool has_k3 = false;    // axpbypcz's k3, as k1 (its k1 and k2 too may be neither: + x)
     uint64_t k3 = 0;
     bool k3_csr = false;
-    bool has_d = false;     // axpbypcz's and requant's divisor, baked: a power of two
+    bool has_d = false;     // the divisor (axpbypcz's, requant's, qmul's, rqadd's): a power of two
     uint64_t d = 1;
-    bool has_lo = false;    // requant's bounds, baked (hi threshold's output too): their bits
-    uint64_t lo = 0;
+    bool d_csr = false;     // ... from its CSR (requant, qmul, rqadd), set at each start
+    bool has_lo = false;    // requant's, qmul's and rqadd's bounds (hi threshold's output too):
+    uint64_t lo = 0;        // their bits, baked or from their CSRs
+    bool lo_csr = false;
     bool has_hi = false;
     uint64_t hi = 0;
+    bool hi_csr = false;
+    int stages = 0;         // SimdLanes' pipeline registers, its latency
     bool seed = false;      // a fold's seed: its last input, its output's lanes (one element
                             // in one word on a fold that sums its lanes)
     int taps = 0;           // a HaloLink's windows T
@@ -201,50 +217,30 @@ public:
         {
             this->shift++;
         }
+        this->latency = p.stages;
+        this->regs.assign(p.stages, std::vector<uint64_t>(this->out_words, 0));
+        this->now.assign(this->out_words, 0);
     }
 
     void eval(const std::vector<const uint64_t *> &in, const SnaxEnables &) override
     {
-        if (this->p.op == SNAX_OP_AXPBYPCZ)
+        // NB (D227): pipelined, the output is the last stage's register; this cycle's result
+        // goes into the first on adv
+        if (!this->regs.empty())
         {
-            const bool has[3] = {this->p.has_k1, this->p.has_k2, this->p.has_k3};
-            const uint64_t k[3] = {this->p.k1, this->p.k2, this->p.k3};
-            snax_op_axpbypcz(this->p.lanes, this->p.in_types.data(), this->p.op_type,
-                this->p.out_type, in.data(), has, k, this->shift, this->out_.data());
-            return;
+            this->out_ = this->regs.back();
         }
-        if (this->p.op == SNAX_OP_REQUANT)
-        {
-            snax_op_requant(this->p.lanes, this->p.in_types[0], this->p.op_type, this->p.out_type,
-                in[0], this->shift, this->p.lo, this->p.hi, this->out_.data());
-            return;
-        }
-        if (this->p.op == SNAX_OP_THRESHOLD)
-        {
-            snax_op_threshold(this->p.lanes, this->p.in_types[0], this->p.op_type,
-                this->p.out_type, in[0], this->p.k, this->p.hi, this->out_.data());
-            return;
-        }
-        if (this->p.op == SNAX_OP_AXPBY)
-        {
-            snax_op_axpby(this->p.lanes, this->p.in_types[0], this->p.in_types[1],
-                this->p.op_type, this->p.out_type, in[0], in[1], this->p.k1, this->p.has_k2,
-                this->p.k2, this->out_.data());
-            return;
-        }
-        if (this->p.has_k)
-        {
-            snax_op_elementwise_k(this->p.op, this->p.lanes, this->p.in_types[0],
-                this->p.op_type, this->p.out_type, in[0], this->p.k, this->out_.data());
-            return;
-        }
-        // NB (D175): at opType, which the kernel's casts may set wider than the inputs'
-        snax_op_elementwise_at(this->p.op, this->p.lanes, this->p.in_types[0],
-            this->p.in_types[1], this->p.op_type, this->p.out_type, in[0], in[1],
-            this->out_.data());
+        this->compute(in, this->regs.empty() ? this->out_.data() : this->now.data());
     }
 
-    void commit(const SnaxEnables &) override {}
+    void commit(const SnaxEnables &en) override
+    {
+        if (!this->regs.empty() && en.adv)
+        {
+            std::rotate(this->regs.rbegin(), this->regs.rbegin() + 1, this->regs.rend());
+            this->regs.front() = this->now;
+        }
+    }
 
     bool set_scalar(const std::string &slot, uint64_t bits) override
     {
@@ -264,6 +260,19 @@ public:
         {
             this->p.k3 = bits;
         }
+        else if (slot == "d" && this->p.d_csr)
+        {
+            // NB (D228): d's CSR holds d, a power of two: the lanes shift by its trailing zeros
+            this->shift = snax_trailing_zeros(this->p.op_type, bits);
+        }
+        else if (slot == "lo" && this->p.lo_csr)
+        {
+            this->p.lo = bits;
+        }
+        else if (slot == "hi" && this->p.hi_csr)
+        {
+            this->p.hi = bits;
+        }
         else
         {
             return false;
@@ -272,8 +281,65 @@ public:
     }
 
 private:
+    // The lanes' result this cycle into out
+    void compute(const std::vector<const uint64_t *> &in, uint64_t *out) const
+    {
+        const SnaxDatapathParams &p = this->p;
+        switch (p.op)
+        {
+            case SNAX_OP_AXPBYPCZ:
+            {
+                const bool has[3] = {p.has_k1, p.has_k2, p.has_k3};
+                const uint64_t k[3] = {p.k1, p.k2, p.k3};
+                snax_op_axpbypcz(p.lanes, p.in_types.data(), p.op_type, p.out_type, in.data(),
+                    has, k, this->shift, out);
+                return;
+            }
+            case SNAX_OP_REQUANT:
+                snax_op_requant(p.lanes, p.in_types[0], p.op_type, p.out_type, in[0],
+                    this->shift, p.lo, p.hi, out);
+                return;
+            case SNAX_OP_THRESHOLD:
+                snax_op_threshold(p.lanes, p.in_types[0], p.op_type, p.out_type, in[0], p.k,
+                    p.hi, out);
+                return;
+            case SNAX_OP_AXPBY:
+                snax_op_axpby(p.lanes, p.in_types[0], p.in_types[1], p.op_type, p.out_type,
+                    in[0], in[1], p.k1, p.has_k2, p.k2, out);
+                return;
+            case SNAX_OP_IEXP:
+                snax_op_iexp(p.lanes, p.in_types[0], p.in_types[1], p.op_type, p.out_type, in[0],
+                    in[1], p.k1, p.k2, p.k3, out);
+                return;
+            case SNAX_OP_RECIP:
+                // NB (D227): k at the firing for the whole result, where the RTL's divider reads
+                // k's pin in every stage: a slot's CSR holds still while results are in flight
+                // (the shell holds CSR writes while the group is busy)
+                snax_op_recip(p.lanes, p.in_types[0], p.op_type, p.out_type, in[0], p.k, out);
+                return;
+            case SNAX_OP_QMUL:
+            case SNAX_OP_RQADD:
+                snax_op_qmul_rqadd(p.op == SNAX_OP_QMUL, p.lanes, p.in_types[0], p.in_types[1],
+                    p.op_type, p.out_type, in[0], in[1], this->shift, p.lo, p.hi, out);
+                return;
+            default:
+                break;
+        }
+        if (p.has_k)
+        {
+            snax_op_elementwise_k(p.op, p.lanes, p.in_types[0], p.op_type, p.out_type, in[0],
+                p.k, out);
+            return;
+        }
+        // NB (D175): at opType, which the kernel's casts may set wider than the inputs'
+        snax_op_elementwise_at(p.op, p.lanes, p.in_types[0], p.in_types[1], p.op_type,
+            p.out_type, in[0], in[1], out);
+    }
+
     SnaxDatapathParams p;
     int shift = 0;  // log2(d)
+    std::vector<std::vector<uint64_t>> regs;  // the stage registers, the first first
+    std::vector<uint64_t> now;                // this cycle's result, pipelined
 };
 
 
@@ -482,11 +548,10 @@ public:
             uint64_t x = snax_lane_cast(snax_lane_get(in[0], p.in_types[0].width, en.lane),
                 p.in_types[0], p.out_type);
             this->next = en.first && en.lane == 0 ? x
-                : snax_op_compute(SNAX_OP_ADD, p.out_type, this->acc, x);
+                : snax_op_compute(p.op, p.out_type, this->acc, x);
             if (p.seed && en.first && en.fire)  // the job's first beat taken: its seed too
             {
-                this->next = snax_op_compute(SNAX_OP_ADD, p.out_type, this->next,
-                    snax_seed(p, in));
+                this->next = snax_op_compute(p.op, p.out_type, this->next, snax_seed(p, in));
             }
         }
     }
@@ -612,10 +677,54 @@ inline const std::map<std::string, SnaxDatapathEntry> &snax_datapaths()
     static const std::map<std::string, SnaxDatapathEntry> registry = {
         {"SimdLanes", {true, false, false, [](const SnaxDatapathParams &p, std::string *why) {
             SnaxType t;
-            if (p.has_d && (p.d == 0 || (p.d & (p.d - 1))))
+            bool clamps = p.op == SNAX_OP_REQUANT || p.op == SNAX_OP_QMUL || p.op == SNAX_OP_RQADD;
+            bool two = p.in_types.size() == 2 &&
+                snax_op_result_type(p.in_types[0], p.in_types[1], &t) && snax_holds(p.op_type, t);
+            if (p.has_d && !p.d_csr && (p.d == 0 || (p.d & (p.d - 1))))
             {
                 *why = "d " + std::to_string(p.d) + ": a power of two, the lanes shift by it";
                 return std::unique_ptr<SnaxDatapath>();
+            }
+            else if (p.stages < 0)
+            {
+                *why = "stages " + std::to_string(p.stages) + ": 0 or more";
+                return std::unique_ptr<SnaxDatapath>();
+            }
+            else if ((p.d_csr || p.lo_csr || p.hi_csr) && !clamps)
+            {
+                *why = "d, lo and hi from their CSRs are requant's, qmul's and rqadd's";
+                return std::unique_ptr<SnaxDatapath>();
+            }
+            else if (p.op == SNAX_OP_IEXP)
+            {
+                if (!two || !p.has_k1 || !p.has_k2 || !p.has_k3 || p.k1_csr || p.k2_csr ||
+                    p.k3_csr || snax_lane_value(p.op_type, p.k1) < 1 || p.has_k || p.has_d ||
+                    p.has_lo || p.has_hi)
+                {
+                    *why = "iexp: two inputs at an opType that holds their result type, k1 (at "
+                        "least 1), k2 and k3 baked";
+                    return std::unique_ptr<SnaxDatapath>();
+                }
+            }
+            else if (p.op == SNAX_OP_RECIP)
+            {
+                if (p.in_types.size() != 1 || !snax_holds(p.op_type, p.in_types[0]) || !p.has_k ||
+                    p.has_k1 || p.has_k2 || p.has_k3 || p.has_d || p.has_lo || p.has_hi)
+                {
+                    *why = "recip: one input at an opType that holds it, k baked or from its CSR";
+                    return std::unique_ptr<SnaxDatapath>();
+                }
+            }
+            else if (p.op == SNAX_OP_QMUL || p.op == SNAX_OP_RQADD)
+            {
+                if (!two || !p.has_d || !p.has_lo || !p.has_hi || p.has_k || p.has_k1 ||
+                    p.has_k2 || p.has_k3)
+                {
+                    *why = std::string(p.op == SNAX_OP_QMUL ? "qmul" : "rqadd") + ": two inputs "
+                        "at an opType that holds their result type, d, lo and hi each baked or "
+                        "from its CSR";
+                    return std::unique_ptr<SnaxDatapath>();
+                }
             }
             else if (p.op == SNAX_OP_AXPBYPCZ)
             {
@@ -636,14 +745,15 @@ inline const std::map<std::string, SnaxDatapathEntry> &snax_datapaths()
                     p.has_d != requant || p.has_k == requant)
                 {
                     *why = requant ? "requant: one input at an opType that holds it, d, lo and hi "
-                        "baked" : "threshold: one input at an opType that holds it, k baked or "
-                        "from its CSR, hi baked";
+                        "each baked or from its CSR" : "threshold: one input at an opType that "
+                        "holds it, k baked or from its CSR, hi baked";
                     return std::unique_ptr<SnaxDatapath>();
                 }
             }
             else if (p.has_k3 || p.has_d || p.has_lo || p.has_hi)
             {
-                *why = "k3, d, lo and hi are axpbypcz's, requant's and threshold's";
+                *why = "k3, d, lo and hi are axpbypcz's, requant's, threshold's, iexp's, qmul's "
+                    "and rqadd's";
                 return std::unique_ptr<SnaxDatapath>();
             }
             else if (p.op == SNAX_OP_AXPBY)
@@ -658,7 +768,7 @@ inline const std::map<std::string, SnaxDatapathEntry> &snax_datapaths()
             }
             else if (p.has_k1 || p.has_k2)
             {
-                *why = "k1 and k2 are axpby's and axpbypcz's";
+                *why = "k1 and k2 are axpby's, axpbypcz's and iexp's";
                 return std::unique_ptr<SnaxDatapath>();
             }
             else if (p.has_k)
@@ -679,9 +789,10 @@ inline const std::map<std::string, SnaxDatapathEntry> &snax_datapaths()
             return std::unique_ptr<SnaxDatapath>(new SnaxSimdLanes(p));
         }}},
         {"TreeAccumulate", {true, true, true, [](const SnaxDatapathParams &p, std::string *why) {
-            if (p.in_types.size() != (p.seed ? 2u : 1u) || p.op != SNAX_OP_ADD)
+            if (p.in_types.size() != (p.seed ? 2u : 1u) ||
+                (p.op != SNAX_OP_ADD && p.op != SNAX_OP_MAX))
             {
-                *why = "one input (two seeded: a, then the seed), op add";
+                *why = "one input (two seeded: a, then the seed), op add or max";
                 return std::unique_ptr<SnaxDatapath>();
             }
             return std::unique_ptr<SnaxDatapath>(new SnaxTreeAccumulate(p));
@@ -714,9 +825,10 @@ inline const std::map<std::string, SnaxDatapathEntry> &snax_datapaths()
             return std::unique_ptr<SnaxDatapath>(new SnaxLaneAccumulate(p));
         }}},
         {"SerialAccumulate", {true, true, true, [](const SnaxDatapathParams &p, std::string *why) {
-            if (p.in_types.size() != (p.seed ? 2u : 1u))
+            if (p.in_types.size() != (p.seed ? 2u : 1u) ||
+                (p.op != SNAX_OP_ADD && p.op != SNAX_OP_MAX))
             {
-                *why = "one input (two seeded: a, then the seed)";
+                *why = "one input (two seeded: a, then the seed), op add or max";
                 return std::unique_ptr<SnaxDatapath>();
             }
             return std::unique_ptr<SnaxDatapath>(new SnaxSerialAccumulate(p));

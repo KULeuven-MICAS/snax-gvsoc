@@ -68,6 +68,12 @@
 // firing only, so the bank takes one result of its producer every ROWS
 // firings (n_producer = n_bank / ROWS * T_producer).
 //
+// A unit without a bank may hold too (UnitCfg::hold_beats): its held inputs
+// count, and are taken, where its firings mod H = 0, H its HOLD_BEATS from
+// the start (hold[k]), and kept for H firings, as a bank's for its rows. It
+// stays a unit of one row: no sink, a result a firing as before; no held
+// link goes into it.
+//
 // A fork's buffered branch (ForkLink) gives the fork's beat to a unit further
 // down a chain, after every unit of the fork, through a ring of D >= 1 beats:
 // the beat is taken when every unit of the fork fires and the buffer has room
@@ -199,6 +205,7 @@ public:
         bool seeded = false;    // one more outer input, its seed, taken once per job
         int rows = 1;           // a bank's rows R: ROWS at most R per run
         bool held = false;      // it has held inputs, taken on a row's first firing
+        bool hold_beats = false;    // without a bank: held for H firings, its HOLD_BEATS
     };
 
     // An edge: unit from's output into input to_input of unit to (its index among the
@@ -328,11 +335,14 @@ public:
         for (size_t k = 0; k < n; k++)
         {
             if (units[k].rows < 1 || (units[k].rows > 1 && !outs[k].empty()) ||
-                (units[k].held && units[k].rows == 1))
+                (units[k].held && units[k].rows == 1 && !units[k].hold_beats) ||
+                (units[k].hold_beats && units[k].rows > 1))
             {
                 return "unit " + std::to_string(k) + ": rows " + std::to_string(units[k].rows) +
-                    (units[k].held ? ", held inputs" : "") + "; a bank has one row or more, is a "
-                    "chain's sink, and a hold counts its rows";
+                    (units[k].held ? ", held inputs" : "") +
+                    (units[k].hold_beats ? ", hold_beats" : "") + "; a bank has one row or more "
+                    "and is a chain's sink, and a hold counts its rows or, without a bank, its "
+                    "hold_beats";
             }
             if (outs[k].size() > 1)
             {
@@ -563,6 +573,7 @@ public:
         this->jobs.assign(this->outputs.size(), 0);
         this->job_beats.assign(this->cfg.size(), 1);
         this->rows.assign(this->cfg.size(), 1);
+        this->hold.assign(this->cfg.size(), 1);
         this->firings_per_run.assign(this->cfg.size(), 0);
         for (size_t k = 0; k < this->u.size(); k++)
         {
@@ -632,10 +643,12 @@ public:
     }
 
     // A start of jobs (one per output, in output_units' order), unit k a result every
-    // job_beats[k] firings, its bank's ROWS rows[k] (empty: 1 each), offered in cycle; the
-    // caller keeps every n_k within 32 bits and each ROWS from 1 to its rows, dividing its T
+    // job_beats[k] firings, its bank's ROWS rows[k] (empty: 1 each), its HOLD_BEATS hold[k]
+    // (empty: 1 each), offered in cycle; the caller keeps every n_k within 32 bits, each ROWS
+    // from 1 to its rows, dividing its T, and each HOLD_BEATS 1 or more
     Start start(int64_t cycle, const std::vector<uint32_t> &jobs,
-        const std::vector<uint32_t> &job_beats, const std::vector<uint32_t> &rows = {})
+        const std::vector<uint32_t> &job_beats, const std::vector<uint32_t> &rows = {},
+        const std::vector<uint32_t> &hold = {})
     {
         if (!this->idle(cycle))
         {
@@ -658,6 +671,7 @@ public:
         this->jobs = jobs;
         this->job_beats = job_beats;
         this->rows = rows.empty() ? std::vector<uint32_t>(this->cfg.size(), 1) : rows;
+        this->hold = hold.empty() ? std::vector<uint32_t>(this->cfg.size(), 1) : hold;
         std::vector<uint64_t> n = this->firings_for(jobs, job_beats, this->rows);
         for (size_t k = 0; k < n.size(); k++)
         {
@@ -875,6 +889,7 @@ public:
     std::vector<uint32_t> jobs;
     std::vector<uint32_t> job_beats;        // per unit, its T: a result every T-th firing
     std::vector<uint32_t> rows;             // per unit, its ROWS: the bank's rows used
+    std::vector<uint32_t> hold;             // per unit, its HOLD_BEATS: H without a bank
     std::vector<uint32_t> firings_per_run;  // per unit, its n
     int64_t classes[NB_CLASSES];
     int runs;
@@ -942,10 +957,10 @@ private:
             const UnitState &us = this->u[k];
             // a seeded unit's job's first beats (a bank's row's each) wait for its seed too;
             // NB (D190): a held input's beat is needed only on a row's first firing
-            // NB (D197): a held link's too
+            // NB (D197): a held link's too; NB (D225): without a bank, every H-th firing
             uint32_t d = us.firings % this->job_beats[k];
             bool first = d < this->rows[k];
-            bool taking = us.firings % this->rows[k] == 0;
+            bool taking = us.firings % this->period(k) == 0;
             // NB (D211): a halo's source is needed only while it has beats left
             int h = this->halo_of[k];
             bool filling = h >= 0 && this->hl[h] < (uint32_t)this->halos[h].held;
@@ -1023,8 +1038,15 @@ private:
                 *waits = *waits || (wants[k] && !this->outer_ok[k]);
             }
             st.seed = st.fire && st.first && c.seeded;
-            st.take = st.fire && st.row == 0 && (c.held || this->holding[k]);
+            st.take = st.fire && us.firings % this->period(k) == 0 &&
+                (c.held || this->holding[k]);
         }
+    }
+
+    // Unit k's firings a held beat is kept: its bank's ROWS, else its HOLD_BEATS, else 1
+    uint32_t period(size_t k) const
+    {
+        return this->cfg[k].rows > 1 ? this->rows[k] : this->cfg[k].hold_beats ? this->hold[k] : 1;
     }
 
     // Whether halo h's source has beats left: its loads below its unit's N
@@ -1411,6 +1433,7 @@ public:
             en[k].lane = u.lane;
             en[k].row = u.row;
             en[k].en = u.fire;
+            en[k].adv = !u.frozen;  // NB (D227): a pipelined unit's registers move with its slots
         }
         for (size_t i = 0; i < this->buffers.size(); i++)
         {

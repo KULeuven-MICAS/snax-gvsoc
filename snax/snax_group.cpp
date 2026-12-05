@@ -51,7 +51,12 @@
 //                                   it holds on the others; outer, or a held
 //                                   link's (its one-lane beat popped into the
 //                                   hold register); never the seed or forked;
-//                                   absent, false
+//                                   or, with hold_beats, an outer broadcast
+//                                   input of a unit without a bank, taken
+//                                   every HOLD_BEATS-th firing; absent, false
+//                hold_beats         optional: a unit without a bank whose held
+//                                   inputs are kept for HOLD_BEATS firings,
+//                                   from the start; absent, false
 //                copies             optional: a copied unit's levels' counts,
 //                                   outermost first: one datapath per
 //                                   copy, all on the rule's enables
@@ -73,19 +78,24 @@
 //                                   value given as 0 while the job is below
 //                                   CARRY, from the start; absent, false
 //                op                 SimdLanes' op (add ... max, axpby,
-//                                   axpbypcz, requant or threshold); a
-//                                   fold's add
+//                                   axpbypcz, requant, threshold, iexp,
+//                                   recip, qmul or rqadd); a fold's add or
+//                                   max
 //                k                  SimdLanes' constant at one stream,
 //                                   decimal ("0", "-3"), its second operand
 //                                   at opType for every lane; "" at two
 //                k1, k2, k3         axpby's and axpbypcz's baked k1, k2
 //                                   and k3, decimal; "" when not baked
-//                d, lo, hi          axpbypcz's and requant's divisor d (a
-//                                   power of two), requant's bounds lo and
-//                                   hi, threshold's hi, decimal; "" when
-//                                   the op has none
+//                d, lo, hi          axpbypcz's, requant's, qmul's and
+//                                   rqadd's divisor d (a power of two), the
+//                                   last three's bounds lo and hi,
+//                                   threshold's hi, decimal; "" when the op
+//                                   has none or reads it from its CSR
+//                stages             optional: SimdLanes' pipeline registers,
+//                                   its latency; absent, 0
 //                scalars            the slots read from CSRs (k at one
-//                                   stream, k1, k2, k3), in CSR order, each
+//                                   stream, k1, k2, k3; d, lo and hi of
+//                                   requant, qmul and rqadd), in CSR order, each
 //                                   [slot, words]: 1 word, or 2 at 64 bits
 //                                   (low first), sent at each start
 //                accumulate, reg_out  Mac's variant
@@ -130,8 +140,9 @@
 //                  unit order, 32-bit words (a group without one: the JOBS and a
 //                  word 1, as SnaxShell sends it), then per unit in unit order
 //                  its ROWS (a bank's: 1 to rows, dividing its T), its CARRY (a
-//                  carried seed's) and its scalars' words, in CSR order, the
-//                  scalars setting their slots; refused (DENIED, after a
+//                  carried seed's), its scalars' words and its HOLD_BEATS (a
+//                  hold_beats unit's: 1 or more), in CSR order, the scalars
+//                  setting their slots; refused (DENIED, after a
 //                  warning) while busy. A JOBS or any T 0 (the empty run, which
 //                  the shell never sends) is answered and ignored; a firing
 //                  count past 32 bits is a fatal error
@@ -251,6 +262,7 @@ private:
     std::vector<uint32_t> fixed_t;      // per unit: its t, 0 from the start
     std::vector<int> bank_rows;         // per unit: its bank's rows R, 1 without
     std::vector<bool> carried;          // per unit: its seed is carried
+    std::vector<bool> hold_beats;       // per unit: it holds without a bank, its HOLD_BEATS
     std::vector<uint32_t> carry_jobs;   // per unit: its CARRY, from the start
     // per unit, its slots read from CSRs, each (slot, words), in CSR order
     std::vector<std::vector<std::pair<std::string, int>>> scalars;
@@ -425,8 +437,17 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             this->trace.fatal("Property %s.carry: true, but the unit has no seed; a carried "
                 "port is a fold's seed: carry false, or give the unit its seed\n", w.c_str());
         }
+        js::Config *hold_beats_prop = u->get("hold_beats");
+        bool hold_beats = hold_beats_prop &&
+            this->props.as_bool(hold_beats_prop, w + ".hold_beats");
+        if (hold_beats && p.rows > 1)
+        {
+            this->trace.fatal("Property %s.hold_beats: true, but the unit has a bank of %d rows; "
+                "a bank holds for its rows\n", w.c_str(), p.rows);
+        }
         this->bank_rows.push_back(p.rows);
         this->carried.push_back(carry);
+        this->hold_beats.push_back(hold_beats);
         bool held = false;
         for (size_t i = 0; i < ins.size(); i++)
         {
@@ -441,10 +462,12 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
                 std::to_string(i) + "]");
             bool hold = holds && this->props.as_bool(kept[i], w + ".hold[" + std::to_string(i) +
                 "]");
-            if (hold && (is_seed || !broadcast || p.rows < 2))
+            if (hold && (is_seed || !broadcast || (p.rows < 2 && !hold_beats) ||
+                (hold_beats && port.empty())))
             {
                 this->trace.fatal("Property %s.hold[%ld]: true, but a held input is a broadcast "
-                    "input of a bank (rows above 1), not the seed\n", w.c_str(), i);
+                    "input of a bank (rows above 1), outer or a held link's, or an outer one of "
+                    "a hold_beats unit, never the seed\n", w.c_str(), i);
             }
             held = held || (hold && !port.empty());
             if (broadcast && ((port.empty() && !hold) || is_seed || p.lanes < 2))
@@ -558,10 +581,13 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         if (p.op == -1)
         {
             this->trace.fatal("Property %s.op: \"%s\", not an op (add, sub, mul, and, or, xor, "
-                "min, max, axpby, axpbypcz, requant, threshold)\n", w.c_str(), op.c_str());
+                "min, max, axpby, axpbypcz, requant, threshold, iexp, recip, qmul, rqadd)\n",
+                w.c_str(), op.c_str());
         }
         p.accumulate = this->props.bool_prop(u, "accumulate", w);
         p.reg_out = this->props.bool_prop(u, "reg_out", w);
+        js::Config *stages_prop = u->get("stages");
+        p.stages = stages_prop ? this->props.as_int(stages_prop, w + ".stages") : 0;
         // A baked slot: decimal, its bits; "" not baked
         auto baked = [&](const char *key, bool *has, uint64_t *bits) {
             std::string text = this->props.str_prop(u, key, w);
@@ -605,16 +631,19 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             }
             std::string slot = this->props.as_str(pair[0], at_i);
             int words = this->props.as_int(pair[1], at_i);
-            bool *has = slot == "k" ? &p.has_k : slot == "k1" ? &p.has_k1 : slot == "k2" ? &p.has_k2
-                : slot == "k3" ? &p.has_k3 : nullptr;
-            if (!has || *has || (words != 1 && words != 2))
+            const std::map<std::string, std::pair<bool *, bool *>> csr_slots = {
+                {"k", {&p.has_k, &p.k_csr}}, {"k1", {&p.has_k1, &p.k1_csr}},
+                {"k2", {&p.has_k2, &p.k2_csr}}, {"k3", {&p.has_k3, &p.k3_csr}},
+                {"d", {&p.has_d, &p.d_csr}}, {"lo", {&p.has_lo, &p.lo_csr}},
+                {"hi", {&p.has_hi, &p.hi_csr}}};
+            auto at = csr_slots.find(slot);
+            if (at == csr_slots.end() || *at->second.first || (words != 1 && words != 2))
             {
-                this->trace.fatal("Property %s: [\"%s\", %d]: a slot k, k1, k2 or k3 not baked, of "
-                    "1 or 2 words\n", at_i.c_str(), slot.c_str(), words);
+                this->trace.fatal("Property %s: [\"%s\", %d]: a slot k, k1, k2, k3, d, lo or hi "
+                    "not baked, of 1 or 2 words\n", at_i.c_str(), slot.c_str(), words);
             }
-            *has = true;
-            (slot == "k" ? p.k_csr : slot == "k1" ? p.k1_csr : slot == "k2" ? p.k2_csr : p.k3_csr) =
-                true;
+            *at->second.first = true;
+            *at->second.second = true;
             this->scalars.back().push_back({slot, words});
             this->scalar_words += words;
         }
@@ -646,6 +675,11 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         c.seeded = p.seed;
         c.rows = p.rows;
         c.held = held;
+        c.hold_beats = hold_beats;
+        if (hold_beats && !held)
+        {
+            this->trace.fatal("Property %s.hold_beats: true, but no input is held\n", w.c_str());
+        }
         if (c.latency != dp->latency || c.ii != 1 || c.span != dp->span)
         {
             this->trace.fatal("Property %s.latency, ii, span: %d, %d, %d; %s is %d, 1, %d\n",
@@ -1131,17 +1165,17 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
         open += t == 0;
     }
     size_t nb_jobs = _this->out_itf.size();
-    size_t unit_words = _this->scalar_words;    // ROWS, CARRY and the scalars, per unit
+    size_t unit_words = _this->scalar_words;    // ROWS, CARRY, scalars, HOLD_BEATS, per unit
     for (size_t k = 0; k < _this->fixed_t.size(); k++)
     {
-        unit_words += (_this->bank_rows[k] > 1) + _this->carried[k];
+        unit_words += (_this->bank_rows[k] > 1) + _this->carried[k] + _this->hold_beats[k];
     }
     size_t words = nb_jobs + (open ? open : 1) + unit_words;
     if (!req->get_is_write() || req->get_size() != 4 * words)
     {
         _this->trace.force_warning("Unexpected access on ctrl (size: %ld, is_write: %d): a "
             "start is a write of %ld words, a JOBS per output and each fold's JOB_BEATS (or "
-            "1), then each unit's ROWS, CARRY and scalars'\n", req->get_size(),
+            "1), then each unit's ROWS, CARRY, scalars' and HOLD_BEATS\n", req->get_size(),
             req->get_is_write(), words);
         return vp::IO_REQ_INVALID;
     }
@@ -1159,7 +1193,7 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
             "(1)\n", cycle, w[nb_jobs]);
     }
     next = nb_jobs + (open ? open : 1);
-    std::vector<uint32_t> rows(_this->fixed_t.size(), 1);
+    std::vector<uint32_t> rows(_this->fixed_t.size(), 1), hold(_this->fixed_t.size(), 1);
     for (size_t k = 0; k < _this->scalars.size(); k++)
     {
         // NB (D191): a bank's ROWS, the rows a run uses
@@ -1187,6 +1221,16 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
             _this->trace.msg(vp::Trace::LEVEL_DEBUG, "Start at cycle %ld: unit %ld's %s 0x%lx\n",
                 cycle, k, slot.first.c_str(), bits);
         }
+        // NB (D225): a unit without a bank keeps its held inputs HOLD_BEATS firings
+        if (_this->hold_beats[k])
+        {
+            hold[k] = w[next++];
+            if (hold[k] < 1)
+            {
+                _this->trace.fatal("Start at cycle %ld: unit %ld's HOLD_BEATS %u; it holds for 1 "
+                    "firing or more\n", cycle, k, hold[k]);
+            }
+        }
     }
     for (uint64_t n : _this->rule.firings_for(jobs, ts, rows))
     {
@@ -1197,7 +1241,7 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
         }
     }
 
-    switch (_this->rule.start(cycle, jobs, ts, rows))
+    switch (_this->rule.start(cycle, jobs, ts, rows, hold))
     {
         case SnaxGroupRule::REFUSED:
             _this->trace.force_warning("Start (shell CSRs from %d) refused at cycle %ld: busy\n",

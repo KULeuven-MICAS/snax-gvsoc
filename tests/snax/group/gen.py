@@ -55,6 +55,19 @@ def dot_data(seed, jobs, beats, lanes):
     return {"lanes": lanes, "a": a.tolist(), "b": b.tolist(), "sums": sums.tolist()}
 
 
+def held_data(seed, jobs, beats, lanes, h):
+    """Random int64 beats of a (lane l of beat i is element i * lanes + l), b one value every h
+    beats (a held input's, one lane for all), and each job's sum of a * its b over its beats,
+    wrapping at int64 as the datapaths do."""
+    rng = np.random.default_rng(seed)
+    i64 = np.iinfo(np.int64)
+    a = rng.integers(i64.min, i64.max, size=jobs * beats * lanes, dtype=np.int64, endpoint=True)
+    b = rng.integers(i64.min, i64.max, size=jobs * beats // h, dtype=np.int64, endpoint=True)
+    prods = a.reshape(-1, h * lanes) * b[:, None]
+    sums = prods.reshape(jobs, beats * lanes).sum(axis=1, dtype=np.int64)
+    return {"lanes": lanes, "a": a.tolist(), "b": b.tolist(), "sums": sums.tolist()}
+
+
 def packed_words(sent_at, pushes_at, d_out):
     """The words the packer sends: push n's result is -(n + 1), its low 64 / d_out bits at its
     slice, the slices above a short last word zero (snax_group.hpp's SnaxPacker)."""
@@ -130,6 +143,7 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
         lines.append(f"unit {u[0]} {u[1]} latency {u[2]} ii 1 span {u[3]} t {ts[k]} "
                      f"inputs {u[4]}" + (" seed 1" if len(u) > 5 and u[5] else "")
                      + (f" rows {extra['rows']}" if extra.get("rows", 1) > 1 else "")
+                     + (f" hold_beats {extra['hold_beats']}" if "hold_beats" in extra else "")
                      + "".join(f" hold {j}" for j in extra.get("hold", ())))  # fmt: skip
     for e in links:
         lines.append(f"link {e['from']} {e['to']} depth {e['depth']}"
@@ -196,6 +210,42 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
         lines.append(f"{cols} | {busy}    # {c}: {note}")
     (HERE / "cases" / f"{name}.txt").write_text("\n".join(lines) + "\n")
     return total
+
+
+def hold_beats_cases():
+    """A unit without a bank that holds (hold_beats H): the softmax's exp of a row's scores
+    against its max, then the row sum. exp (SimdLanes, a's lanes, b one value a row held for
+    its H = 4 firings, taken where fired mod H = 0) -> a wire -> sum (TreeAccumulate, T = H, a
+    row's beats in order), JOBS 3 rows: at L 0 and at 4 stages, alone and with the writer not
+    ready, and at L 0 with b missing between its takes."""
+    h, jobs = 4, 3
+    for stages, seed in ((0, 11), (4, 13)):
+        exp = ("exp", "SimdLanes", stages, 1, 2, False, {"hold_beats": h, "hold": [1]})
+        units = [exp, ("sum", "TreeAccumulate", 1, 1, 0)]
+        at = f"L {stages}" + (f" (stages {stages})" if stages else "")
+        tag = f"hold_beats_h{h}" + (f"_l{stages}" if stages else "")
+        write(tag, f"exp (SimdLanes at {at}, b held for H = {h} firings) -> a wire -> sum "
+              f"(TreeAccumulate, T {h}), JOBS {jobs}", units, [0], jobs, [1, h],
+              comment=["b is taken on the exp's firings 0, 4 and 8 and kept for the row's other "
+                       "three; a row's beats reach the sum one after another",
+                       f"random int64 data (numpy seed {seed}); each job's sum of a * its b"],
+              data=held_data(seed, jobs, h, W, h))
+        write(f"{tag}_backpressure", f"the same at {at}, the writer not ready in cycles 4 to 6",
+              units, [0], jobs, [1, h], ready=lambda c: 0 if 4 <= c <= 6 else 1,
+              comment=["the sum holds its first row's result, the exp its next beat on the "
+                       "wire; b is still taken once a row",
+                       f"random int64 data (numpy seed {seed + 1}); each job's sum of a * its b"],
+              data=held_data(seed + 1, jobs, h, W, h))
+    exp = ("exp", "SimdLanes", 0, 1, 2, False, {"hold_beats": h, "hold": [1]})
+    late = {2, 3, 4, 5}  # b missing on firings 1 to 3 (no wait) and on firing 4's cycle (a wait)
+    write(f"hold_beats_h{h}_b_late", f"exp (SimdLanes, b held for H = {h}) -> a wire -> sum "
+          f"(TreeAccumulate, T {h}), JOBS {jobs}, b missing in cycles 2 to 5",
+          [exp, ("sum", "TreeAccumulate", 1, 1, 0)], [0], jobs, [1, h],
+          valid=lambda c: (1, 0 if c in late else 1),
+          comment=["b is needed only where fired mod H = 0: its absence on the row's other "
+                   "firings costs nothing, on the next row's first a stall_in cycle",
+                   "random int64 data (numpy seed 15); each job's sum of a * its b"],
+          data=held_data(15, jobs, h, W, h))
 
 
 def seed_cases():
@@ -722,12 +772,23 @@ def main():
               data=dot_data(seed, j, t, 1))
     write("dot4_jobs0", "dot 4, JOBS 0: the empty run, ignored; busy never rises", u4, [0], 0,
           [2, 1], comment=["the shell ends it in its own cycle (tests/snax/shell)"])
+    # a pipelined SimdLanes (stages 4, a recip's divider): its four registers move with its
+    # valid bits and hold while its head has no room, the writer not ready in cycles 7 to 9
+    piped = [("mul", "SimdLanes", 4, 1, 2), ("sum", "TreeAccumulate", 1, 1, 0)]
+    for depth, seed in ((0, 7), (1, 8)):
+        link = "a buffer of depth 1" if depth else "a wire"
+        write(f"pipe_l4_d{depth}_backpressure", f"dot 3's shape with mul at L 4 (SimdLanes, "
+              f"stages 4) -> {link} -> sum (T 2), JOBS 3, the writer not ready in cycles 7 to 9",
+              piped, [depth], 3, [1, 2], ready=lambda c: 0 if 7 <= c <= 9 else 1,
+              comment=[f"random int64 data (numpy seed {seed}); each job's sum of a * b"],
+              data=dot_data(seed, 3, 2, W))
     seed_cases()
     pack_cases()
     slice_cases()
     fork_cases()
     join_cases()
     bank_cases()
+    hold_beats_cases()
     halo_cases()
     copy_cases()
     print("T, J | " + " | ".join(f"dot {v}" for v in VARIANTS))

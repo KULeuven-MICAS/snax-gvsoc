@@ -55,7 +55,8 @@ JOB_BEATS, else 1; SimdLanes' baked slots (k, k1, k2, k3, d, lo, hi) and the one
 from its CSRs (scalars, each [slot, words]); d_out, its outer output's results per 64-bit
 word (1 unless packed); d_in, per input its pops per 64-bit word (1 unless sliced);
 broadcast, per input whether its reader's one lane goes to all lanes; hold, per input
-whether it is read once a bank row and kept; rows, a Mac's bank rows (1 without); carry,
+whether it is read once a bank row (or HOLD_BEATS firings) and kept; rows, a Mac's bank rows
+(1 without); hold_beats, true for a unit without a bank that holds (its HOLD_BEATS); carry,
 whether its seed is carried; a copied unit's copies (its levels' counts), beats (per input
 its beat map, its copy strides then its lane stride, [] for one a link feeds) and out_beat
 (its output's, [] when linked); its links as edges, each
@@ -189,6 +190,8 @@ def group_units(accelerator, group) -> tuple:
             'op': u.params.get('op', 'add'),
             'accumulate': bool(u.params.get('accumulate', True)),
             'reg_out': bool(u.params.get('regOut', False)),
+            # a pipelined SimdLanes' registers, its latency (absent at 0)
+            **({'stages': u.params['stages']} if u.params.get('stages') else {}),
             **{s: str(u.params[s]) if s in u.params else '' for s in SLOTS},
             'scalars': [[s, len(scalar_csrs(s, dtype))] for s, dtype in u.scalars.items()],
             'latency': u.latency, 'ii': u.ii, 'span': u.span, 't': t,
@@ -197,6 +200,8 @@ def group_units(accelerator, group) -> tuple:
             'd_in': [1 if f'{u.name}.{p}' in buffered else u.ports[p].d_in for p in ins],
             'broadcast': [p.broadcast for p in in_ports],
             'hold': [p.hold for p in in_ports], 'rows': u.params.get('rows', 1),
+            # NB (D225): a unit without a bank holds for its HOLD_BEATS, from the start
+            **({'hold_beats': True} if any(c.name == 'HOLD_BEATS' for c in u.csrs) else {}),
             'carry': any(p.carry for p in in_ports),
             # a copied unit's levels and beat maps, [] on a link (copy-major there)
             **({'copies': list(u.copies),
