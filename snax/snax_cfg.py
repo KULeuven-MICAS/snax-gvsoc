@@ -333,7 +333,7 @@ def jobs_names(sinks: list) -> list:
     JOBS_<SINK> for each of several (snax-forge's design/streamers.py's jobs_csr)."""
     return ['JOBS'] if len(sinks) == 1 else [f'JOBS_{s.upper()}' for s in sinks]
 # The unit CSRs modelled: a fold's JOB_BEATS, a bank's ROWS, a carried seed's CARRY, then its
-# scalars' (scalar_csrs), then a holding unit's HOLD_BEATS (one without a bank, D225)
+# scalars' (scalar_csrs), then a holding unit's HOLD_BEATS (one without a bank)
 UNIT_RW = ('JOB_BEATS', 'ROWS', 'CARRY', 'HOLD_BEATS')
 HOLD_BEATS = 'HOLD_BEATS'
 # The op names (snax_types.hpp's snax_op_names), and SimdLanes' axpby

@@ -405,7 +405,7 @@ class GroupRule:
             for k, (u, places) in enumerate(zip(self.units, self.place)):
                 mine = [(src[k][1] if k in src and i == src[k][0] else seen[i]) for i in places]
                 seeds.append(mine.pop() if u.get("seed") else 1)
-                taking = fired[k] % self.period(k) == 0  # NB (D190 · D225): a held input's beat
+                taking = fired[k] % self.period(k) == 0  # NB (D225): a held input's beat
                 ins.append(all(x for j, x in enumerate(mine)
                                if j not in u.get("hold", ()) or taking))  # fmt: skip
             for k, u in enumerate(self.units):  # a job's first beats (a row's each) wait for
