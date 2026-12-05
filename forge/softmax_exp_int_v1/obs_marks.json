@@ -1,0 +1,47 @@
+[
+ {
+  "mark": 1,
+  "kind": "dma_in",
+  "label": "dma load_s"
+ },
+ {
+  "mark": 2,
+  "kind": "streamer_config",
+  "label": "streamer config rowmax"
+ },
+ {
+  "mark": 3,
+  "kind": "acc_config",
+  "label": "acc config rowmax"
+ },
+ {
+  "mark": 4,
+  "kind": "run",
+  "label": "run rowmax"
+ },
+ {
+  "mark": 5,
+  "kind": "streamer_config",
+  "label": "streamer config softmax_exp"
+ },
+ {
+  "mark": 6,
+  "kind": "acc_config",
+  "label": "acc config softmax_exp"
+ },
+ {
+  "mark": 7,
+  "kind": "run",
+  "label": "run softmax_exp"
+ },
+ {
+  "mark": 8,
+  "kind": "dma_out",
+  "label": "dma store_c"
+ },
+ {
+  "mark": 9,
+  "kind": "check",
+  "label": "check"
+ }
+]
