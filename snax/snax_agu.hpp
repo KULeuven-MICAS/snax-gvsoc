@@ -10,7 +10,8 @@
 // over the spatial bounds fastest first, c = i0 + B0 i1 + B0 B1 i2 + ..., and
 // its offset from the group's address is i0 s0 + i1 s1 + ... (unsigned,
 // wrapping as the AGU's adder does). ENABLED_CHANNEL is ceil(num_channel / 32)
-// CSRs, bit c % 32 of CSR c / 32 channel c's.
+// CSRs, the first holding the highest channels: bit c % 32 of CSR
+// n - 1 - c / 32 is channel c's, n the CSRs' count.
 
 #pragma once
 
@@ -33,8 +34,13 @@ static inline uint32_t snax_spatial_offset(const std::vector<uint32_t> &bounds,
 }
 
 
-// Channel c is on: its bit of ENABLED_CHANNEL, whose first CSR is regs[0]
-static inline bool snax_channel_on(const uint32_t *regs, uint32_t channel)
+// Channel c of num_channel is on: its bit of ENABLED_CHANNEL, whose first CSR
+// is regs[0]. NB (D222): snax_cluster's ReaderWriterIO concatenates the CSRs
+// first one most significant (its apps write the words reversed), so with
+// more than 32 channels channel 0 is in the last CSR.
+static inline bool snax_channel_on(const uint32_t *regs, uint32_t num_channel,
+    uint32_t channel)
 {
-    return (regs[channel / 32] >> (channel % 32)) & 1;
+    uint32_t n = (num_channel + 31) / 32;
+    return (regs[n - 1 - channel / 32] >> (channel % 32)) & 1;
 }
