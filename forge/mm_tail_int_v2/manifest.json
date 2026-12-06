@@ -1,0 +1,36 @@
+{
+ "design": "mm_tail_int_v2",
+ "design_point": "out/design/mm_tail_int_v2/design_point.json",
+ "symbols": {"K": 8, "L": 8, "M": 8, "N": 8},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_mm_tail_int_v2_streamer_mm.hjson", "accelerator.json", "include/streamer_mm_csr_addr_map.h", "include/mm_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0/group_mm",
+ "csrs": {
+  "streamers": [{"name": "mm", "first": 960, "last": 992, "trace": "snax_acc0/streamer_mm"}],
+  "accelerator": {
+   "MM_RW_START": 993,
+   "MM_RW_JOBS": 994,
+   "MM_RW_MUL_A_TYPE": 995,
+   "MM_RW_SUM_JOB_BEATS": 996,
+   "MM_RW_REQUANT_D": 997,
+   "MM_RW_REQUANT_LO": 998,
+   "MM_RW_REQUANT_HI": 999,
+   "MM_RW_REQUANT_OUT_TYPE": 1000,
+   "MM_RO_STATUS": 1001,
+   "MM_RO_BUSY_COUNTER": 1002
+  }
+ },
+ "tasks": [
+  {
+   "name": "z_mult_mm",
+   "beats": 1,
+   "csrs": {"JOBS": 1, "SUM_JOB_BEATS": 1, "MUL_A_TYPE": 1, "REQUANT_OUT_TYPE": 1}
+  },
+  {
+   "name": "u_mult_mm",
+   "beats": 1,
+   "csrs": {"JOBS": 1, "SUM_JOB_BEATS": 1, "MUL_A_TYPE": 0, "REQUANT_OUT_TYPE": 0}
+  }
+ ]
+}

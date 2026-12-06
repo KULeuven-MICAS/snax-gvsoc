@@ -1,0 +1,67 @@
+[
+ {
+  "mark": 1,
+  "kind": "dma_in",
+  "label": "dma load_x"
+ },
+ {
+  "mark": 2,
+  "kind": "dma_in",
+  "label": "dma load_w"
+ },
+ {
+  "mark": 3,
+  "kind": "streamer_config",
+  "label": "streamer config mm"
+ },
+ {
+  "mark": 4,
+  "kind": "acc_config",
+  "label": "acc config mm"
+ },
+ {
+  "mark": 5,
+  "kind": "run",
+  "label": "run mm"
+ },
+ {
+  "mark": 6,
+  "kind": "dma_out",
+  "label": "dma store_p"
+ },
+ {
+  "mark": 7,
+  "kind": "dma_in",
+  "label": "dma load_e"
+ },
+ {
+  "mark": 8,
+  "kind": "dma_in",
+  "label": "dma load_v"
+ },
+ {
+  "mark": 9,
+  "kind": "streamer_config",
+  "label": "streamer config mm"
+ },
+ {
+  "mark": 10,
+  "kind": "acc_config",
+  "label": "acc config mm"
+ },
+ {
+  "mark": 11,
+  "kind": "run",
+  "label": "run mm"
+ },
+ {
+  "mark": 12,
+  "kind": "dma_out",
+  "label": "dma store_u"
+ },
+ {
+  "mark": 13,
+  "kind": "check",
+  "label": "check"
+ }
+]
