@@ -49,8 +49,8 @@ static bool refused(int nb_groups, std::vector<SnaxMuxMover> movers,
 
 // A run of n words at stride t bytes on a reader and a writer of spatial bounds 1 x 3 x k (the
 // depthwise's window, group 0's, k raised to fit), group 1's port: the program's nested strides
-// s = t, t B0, t B0 B1 (one channel: 0) and ENABLED_CHANNEL (1 << n) - 1 by 32-bit CSR, as
-// snax-forge's lower/c.py writes them. Every channel's offset and enable, then the user's
+// s = t, t B0, t B0 B1 (one channel: 0) and ENABLED_CHANNEL (1 << n) - 1 by 32-bit CSR, the
+// highest word first, as snax-forge's lower/c.py writes them. Every channel's offset and enable, then the user's
 // words through the mux: read, its i-th is the word at i t; written, only those words change.
 static void run_on_mover(uint32_t k, uint32_t n, uint32_t t)
 {
@@ -66,12 +66,12 @@ static void run_on_mover(uint32_t k, uint32_t n, uint32_t t)
     std::vector<uint32_t> mask((channels + 31) / 32, 0);
     for (uint32_t c = 0; c < n; c++)
     {
-        mask[c / 32] |= 1u << (c % 32);
+        mask[mask.size() - 1 - c / 32] |= 1u << (c % 32);
     }
     for (uint32_t c = 0; c < channels; c++)
     {
         uint32_t offset = snax_spatial_offset(bounds, strides, c);
-        bool on = snax_channel_on(mask.data(), c);
+        bool on = snax_channel_on(mask.data(), channels, c);
         if (on != (c < n) || (on && offset != (n == 1 ? 0 : c * t)))
         {
             printf("k %u, n %u, t %u: channel %u at %u, %s\n", k, n, t, c, offset,
@@ -97,7 +97,7 @@ static void run_on_mover(uint32_t k, uint32_t n, uint32_t t)
     for (uint32_t c = 0; c < channels; c++)
     {
         uint32_t at = base + snax_spatial_offset(bounds, strides, c);
-        wide[c] = snax_channel_on(mask.data(), c) ? mem[at / 8] : 0;
+        wide[c] = snax_channel_on(mask.data(), channels, c) ? mem[at / 8] : 0;
     }
     rule.to_port(2, wide.data(), beat.data());
     for (uint32_t i = 0; i < n; i++)
@@ -114,7 +114,7 @@ static void run_on_mover(uint32_t k, uint32_t n, uint32_t t)
     rule.to_mover(3, beat.data(), wide.data());
     for (uint32_t c = 0; c < channels; c++)
     {
-        if (snax_channel_on(mask.data(), c))
+        if (snax_channel_on(mask.data(), channels, c))
         {
             after[(base + snax_spatial_offset(bounds, strides, c)) / 8] = wide[c];
         }
