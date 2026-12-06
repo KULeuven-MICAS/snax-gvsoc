@@ -121,6 +121,7 @@ The rule is stepped only in busy cycles, each unit's outer valids ANDed, a seed'
 | `copy_dot2_x2_d1` | dot 2 at 2 copies, a buffer of depth 1 per copy: a two-row matvec, A a row a copy (`{[4], 1}`), x shared; dot2_n8_j2's cycles |
 | `copy_types_a16_out32`, `copy_types_a8_out8` | the inner array at M = 4, N = 4, K = 8, 2 × 4 copies (m, n) of 4 lanes (k): mul (SimdLanes, to int32) -> a wire -> sum (TreeAccumulate, T 2), JOBS 2 blocks; mul's a of int16 and int8 (`{[4, 0], 1}` at both), sum's out of int32 (`{[4, 1], 0}`) and int8 (column-major, `{[1, 2], 0}`): the e @ v task (a int16, out int32, the retypers passing the beats) and the x @ w task (a int8 sign-extended into the int16 beat, out the low 8 bits of each int32 sum in one word); dot3_n8_j2's cycles |
 | `copy_types_add_u8` | a SimdLanes add (uint16, 4 lanes) at 2 copies, JOBS 3, a of uint16 and uint8 at its uint8 task: a's one word zero-extended into the unit's two |
+| `copy_types_mul_a32`, `copy_types_mul_a8` | a SimdLanes mul (int32, 4 lanes) at 2 copies, JOBS 3, a of int32 and int8, b int32, out int32, at each task: at int8 a's one word is sign-extended into the unit's four, and each product keeps all 32 bits, so a lane of a below zero shows a broken extension (the other typed cases keep the low bits only, or read a at its own width) |
 | `slice_mac_bcast_d8` | a seeded Mac alone (T 4, JOBS 2), its b sliced 8 and broadcast: mvt's half 2 at int8; the broadcast is wires, so the rule sees the slicer only |
 
 Their busy cycles E - s, as snax-forge's contract gives them (its Cycles table, and the formulas C2 = JT + 2, C3 = JT + 1, C4 = JT + 2, C5 = J(T + W - 1) + 2, C6 = (J - 1) max(T, W) + T + W + 2):
@@ -136,4 +137,4 @@ Their busy cycles E - s, as snax-forge's contract gives them (its Cycles table, 
 
     tests/snax/group/run.sh
 
-It prints `PASS` per case (`, data` where the dot product, the seeded Mac's sums, a fork case's q and s or a bank's rows, r held a row and each row's seed beat when seeded, or a copy case's pushes, are checked too) and ends with `100 passed, 0 failed`.
+It prints `PASS` per case (`, data` where the dot product, the seeded Mac's sums, a fork case's q and s or a bank's rows, r held a row and each row's seed beat when seeded, or a copy case's pushes, are checked too) and ends with `102 passed, 0 failed`.

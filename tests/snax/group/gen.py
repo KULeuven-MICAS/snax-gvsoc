@@ -802,6 +802,35 @@ def types_cases():
                             {("add", 0): flat(fa), ("add", 1): flat(fb)}, {"add": flat(res)})
           + ["dtypes add in 0 uint16 uint8", "tbeat add in 0 1 4 lane 1", "task add in 0 1"])
 
+    # a SimdLanes mul, 4 lanes at 2 copies ({[4], 1}), a of int32 and int8, b int32, out int32,
+    # in each task: at int8 a's lanes are below zero half the time, so each product (all 32 bits
+    # kept) shows whether a was sign-extended
+    rng = np.random.default_rng(2291)
+    i32 = np.iinfo(np.int32)
+    wrap = lambda x: (x + 2 ** 31) % 2 ** 32 - 2 ** 31  # noqa: E731
+    for a_t in ("int32", "int8"):
+        info = np.iinfo(a_t)
+        xa = rng.integers(info.min, info.max, size=(jobs, 2, w), endpoint=True)
+        xb = rng.integers(i32.min, i32.max, size=(jobs, 2, w), endpoint=True)
+        assert (xa < 0).any() and (xa >= 0).any()
+        fa = [beat_of(xa[f], cp, [w], 1, w) for f in range(jobs)]
+        fb = [beat_of(xb[f], cp, [w], 1, w) for f in range(jobs)]
+        res = [beat_of(wrap(xa[f].astype(object) * xb[f].astype(object)), cp, [w], 1, w)
+               for f in range(jobs)]
+        a_task = int(a_t == "int8")
+        write(f"copy_types_mul_a{a_t[3:]}", f"a SimdLanes mul (int32, 4 lanes) alone at 2 copies, "
+              f"JOBS 3: a of int32 and int8 at {a_t}, b int32, out int32", [("mul", "SimdLanes",
+              0, 1, 2)], [], jobs, [1], valid=lambda c: (1, 1),
+              comment=[f"a's task type {a_task} ({a_t}, a beat of {(4, 1)[a_task]} word(s))"
+                       + (", each lane sign-extended into the unit's int32: a below zero gives "
+                          "a product below zero for b above it" if a_task else "")],
+              header=copy_lines(cp, [("mul", w, ["int32", "int32"], "int32", "int32", "mul")],
+                                {("mul", "in", 0): ([w], 1), ("mul", "in", 1): ([w], 1),
+                                 ("mul", "out", 0): ([w], 1)},
+                                {("mul", 0): flat(fa), ("mul", 1): flat(fb)}, {"mul": flat(res)})
+              + ["dtypes mul in 0 int32 int8", "tbeat mul in 0 1 4 lane 1",
+                 f"task mul in 0 {a_task}"])
+
 
 def main():
     table = {}
