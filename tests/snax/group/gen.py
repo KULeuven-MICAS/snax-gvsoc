@@ -739,6 +739,70 @@ def copy_cases():
     assert cycle_lines("copy_dot2_x2_d1") == cycle_lines("dot2_n8_j2")
 
 
+def types_cases():
+    """Ports of several types over the tasks (dtypes), each through its retyper: the unit built
+    at the widest type, the streamer's beat at the task's. The inner array at 2 x 4 copies (m,
+    n) of 4 lanes (k): mul's a of int16 and int8 (one map), sum's out of int32 and int8 (the
+    int8 beat column-major, {[1, 2], 0}), in its two tasks, e @ v (a int16, out int32) and x @ w
+    (a int8, out int8, the low bits); a SimdLanes add's a of uint16 and uint8 at its uint8 task
+    (zero-extended)."""
+    rng = np.random.default_rng(229)
+    flat = lambda beats: [x for b in beats for x in b]  # noqa: E731
+    m_u, n_u, k_u, M, N, K = 2, 4, 4, 4, 4, 8
+    cp = [m_u, n_u]
+    a_map, b_map, o_maps = ([k_u, 0], 1), ([0, 1], n_u), {"int32": ([n_u, 1], 0),
+                                                          "int8": ([1, m_u], 0)}
+    for a_t, o_t in (("int16", "int32"), ("int8", "int8")):
+        info = np.iinfo(a_t)
+        A = rng.integers(info.min, info.max, size=(M, K), endpoint=True)
+        B = rng.integers(-128, 128, size=(K, N))
+        C = (A.astype(np.int64) @ B).astype(o_t)
+        fa, fb, res = [], [], []
+        for blk in range(M // m_u * N // n_u):
+            i0, j0 = blk // (N // n_u) * m_u, blk % (N // n_u) * n_u
+            per = [(i0 + m, j0 + n) for m in range(m_u) for n in range(n_u)]
+            for kt in range(K // k_u):
+                ks = range(kt * k_u, (kt + 1) * k_u)
+                fa.append(beat_of([[A[i, k] for k in ks] for i, _ in per], cp, *a_map, k_u))
+                fb.append(beat_of([[B[k, j] for k in ks] for _, j in per], cp, *b_map, k_u))
+            res.append(beat_of([[C[i, j]] for i, j in per], cp, *o_maps[o_t], 1))
+        a_task, o_task = int(a_t == "int8"), int(o_t == "int8")
+        name = f"copy_types_a{a_t[3:]}_out{o_t[3:]}"
+        write(name, f"the inner array at M = {M}, N = {N}, K = {K}: mul (SimdLanes, a int16 or "
+              f"int8, b int8, to int32) -> a wire -> sum (TreeAccumulate, T 2, out int32 or "
+              f"int8) at 2 x 4 copies (m, n) of 4 lanes (k), JOBS 2 blocks: a at {a_t}, out at "
+              f"{o_t}", VARIANTS[3][0], [0], 2, [1, 2],
+              comment=[f"a's task type {a_task} ({a_t}, a beat of {(2, 1)[a_task]} word(s)), "
+                       f"out's {o_task} ({o_t}, {(4, 1)[o_task]} word(s)); the unit works at "
+                       "int16 and int32; the control is dot3_n8_j2's"],
+              header=copy_lines(cp, [("mul", k_u, ["int16", "int8"], "int32", "int32", "mul"),
+                                     ("sum", k_u, ["int32"], "int32", "int32", "add")],
+                                {("mul", "in", 0): a_map, ("mul", "in", 1): b_map,
+                                 ("sum", "out", 0): o_maps["int32"]},
+                                {("mul", 0): flat(fa), ("mul", 1): flat(fb)}, {"sum": flat(res)})
+              + ["dtypes mul in 0 int16 int8", "tbeat mul in 0 1 4 0 lane 1",
+                 f"task mul in 0 {a_task}", "dtypes sum out int32 int8",
+                 "tbeat sum out 1 1 2 lane 0", f"task sum out {o_task}"])
+        assert cycle_lines(name) == cycle_lines("dot3_n8_j2")
+
+    # a SimdLanes add, 4 lanes at 2 copies ({[4], 1}), a of uint16 and uint8 at its uint8 task
+    cp, w, jobs = [2], 4, 3
+    xa = rng.integers(0, 256, size=(jobs, 2, w))
+    xb = rng.integers(0, 2 ** 16, size=(jobs, 2, w))
+    fa = [beat_of(xa[f], cp, [w], 1, w) for f in range(jobs)]
+    fb = [beat_of(xb[f], cp, [w], 1, w) for f in range(jobs)]
+    res = [beat_of((xa[f] + xb[f]) % 2 ** 16, cp, [w], 1, w) for f in range(jobs)]
+    write("copy_types_add_u8", "a SimdLanes add (uint16, 4 lanes) alone at 2 copies, JOBS 3: a "
+          "of uint16 and uint8 at uint8", [("add", "SimdLanes", 0, 1, 2)], [], jobs, [1],
+          valid=lambda c: (1, 1),
+          comment=["a's uint8 beat (1 word) zero-extended into the unit's uint16 beat (2 words)"],
+          header=copy_lines(cp, [("add", w, ["uint16", "uint16"], "uint16", "uint16", "add")],
+                            {("add", "in", 0): ([w], 1), ("add", "in", 1): ([w], 1),
+                             ("add", "out", 0): ([w], 1)},
+                            {("add", 0): flat(fa), ("add", 1): flat(fb)}, {"add": flat(res)})
+          + ["dtypes add in 0 uint16 uint8", "tbeat add in 0 1 4 lane 1", "task add in 0 1"])
+
+
 def main():
     table = {}
     for v, (units, depth, fold) in VARIANTS.items():
@@ -791,6 +855,7 @@ def main():
     hold_beats_cases()
     halo_cases()
     copy_cases()
+    types_cases()
     print("T, J | " + " | ".join(f"dot {v}" for v in VARIANTS))
     for t in (2, 4):
         for j in (1, 2):

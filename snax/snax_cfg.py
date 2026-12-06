@@ -108,7 +108,9 @@ accelerator.json, what the standard composite
                               K1_LO and K1_HI at 64 bits, its pin the slot, its
                               width the type's bits, 32 a word, then
                               HOLD_BEATS, a holding unit's without a bank,
-                              of JOBS' width); copies (a
+                              of JOBS' width, then per port of several
+                              types its <PORT>_TYPE, in port order, of
+                              ceil(log2 n) bits for n types); copies (a
                               copied unit's levels' counts, outermost first:
                               that many datapaths in lockstep), and on
                               each of its ports beat {copies, lane}: lane l of
@@ -116,7 +118,17 @@ accelerator.json, what the standard composite
                               sum c_i * copies[i] of the port's beat, gap-free,
                               an output shared by no level (gen.beat); its
                               words are the beat's elements, or with d_in or
-                              d_out one channel per slice of 64 / (width * d)
+                              d_out one channel per slice of 64 / (width * d);
+                              a port of several types over its tasks has
+                              dtypes (2 or more, widest first, widths
+                              strictly decreasing, all intN or all uintN,
+                              dtype the first) and on a copied unit beats,
+                              a beat map per type (the first its beat), each
+                              type's beat whole words, at most its widest's;
+                              it has no slicer or packer, is no broadcast,
+                              held port or seed, is on no link, fork or halo,
+                              and its mover has configurable_channel
+                              (gen.dtypes)
     groups[].links[]          Link: name, from (an out port, "<unit>.<port>"),
                               to (an in port), depth (0 a wire, >= 1 a buffer)
     groups[].fork_links[]     ForkLink: name, to (a forked in port, not its
@@ -336,6 +348,15 @@ def jobs_names(sinks: list) -> list:
 # scalars' (scalar_csrs), then a holding unit's HOLD_BEATS (one without a bank)
 UNIT_RW = ('JOB_BEATS', 'ROWS', 'CARRY', 'HOLD_BEATS')
 HOLD_BEATS = 'HOLD_BEATS'
+# A port of several types (dtypes): its <PORT>_TYPE, the task's type (its index in dtypes), the
+# unit's last CSRs, one per such port in port order, after HOLD_BEATS
+TYPE_SUFFIX = '_TYPE'
+
+
+def type_csr(port: str, dtypes) -> tuple:
+    """A port's <PORT>_TYPE CSR (name, width): the BRM port's name upper-cased, of the bits of
+    an index in dtypes, ceil(log2(len(dtypes)))."""
+    return f'{port.upper()}{TYPE_SUFFIX}', (len(dtypes) - 1).bit_length()
 # The op names (snax_types.hpp's snax_op_names), and SimdLanes' axpby
 OPS = ('add', 'sub', 'mul', 'and', 'or', 'xor', 'min', 'max')
 AXPBY = 'axpby'
@@ -541,13 +562,17 @@ class Port:
     hold: bool = False
     carry: bool = False
     beat: tuple = None  # a copied unit's beat map: (copy strides, outermost first; lane stride)
+    dtypes: tuple = None    # its types over its tasks, widest first (dtype the first), or None
+    beats: tuple = None     # with dtypes on a copied unit: a beat map per type, beat the first
 
-    def positions(self, copies) -> list:
-        """Each (copy, lane)'s element of the port's beat, copies outermost level first and the
-        lane fastest: l * lane + sum c_i * copies[i]; without a beat map, the lanes'."""
-        if self.beat is None:
+    def positions(self, copies, beat=None) -> list:
+        """Each (copy, lane)'s element of the port's beat (or of beat, another map of its),
+        copies outermost level first and the lane fastest: l * lane + sum c_i * copies[i];
+        without a beat map, the lanes'."""
+        beat = self.beat if beat is None else beat
+        if beat is None:
             return list(range(self.lanes))
-        strides, lane = self.beat
+        strides, lane = beat
         pos = [0]
         for count, st in zip(copies, strides):
             pos = [p + c * st for p in pos for c in range(count)]
@@ -1057,18 +1082,35 @@ def _port(node: _Node) -> Port:
     if (hold or carry) and direction != 'in':
         raise CfgTypeError(node.file, node.where('hold' if hold else 'carry'),
             'an input is held or carried (absent when false)')
-    beat = None
-    if 'beat' in node.value:
-        b = node.node('beat')
-        strides, lane = b.get('copies', list), b.get('lane', int)
-        if not strides or any(not isinstance(x, int) or isinstance(x, bool) or x < 0
-                              for x in strides) or lane < 0:
-            raise CfgTypeError(node.file, node.where('beat'),
-                f'{b.value}: a beat map is copies (a stride of 0 or more per copy level) and '
-                'lane (0 or more)')
-        beat = (tuple(strides), lane)
+    beat = _beat_map(node.node('beat')) if 'beat' in node.value else None
+    dtypes = None
+    if 'dtypes' in node.value:
+        names = node.get('dtypes', list)
+        kinds = [DTYPES.get(x) if isinstance(x, str) else None for x in names]
+        if (len(names) < 2 or None in kinds or names[0] != dtype
+                or any(a[0] <= b[0] for a, b in zip(kinds, kinds[1:]))
+                or len({k[1] for k in kinds}) > 1):
+            raise CfgTypeError(node.file, node.where('dtypes'),
+                f'{names!r}: a port\'s types over its tasks are 2 or more, widest first (widths '
+                f'strictly decreasing), all intN or all uintN, the first its dtype {dtype!r} '
+                '(absent with one type)')
+        dtypes = tuple(names)
+    beats = (tuple(_beat_map(b) for b in node.nodes('beats')) if 'beats' in node.value
+             else None)
     return Port(port=node.get('port', str), dtype=dtype, lanes=lanes, dir=direction, d_out=d_out,
-                d_in=d_in, broadcast=broadcast, hold=hold, carry=carry, beat=beat)
+                d_in=d_in, broadcast=broadcast, hold=hold, carry=carry, beat=beat, dtypes=dtypes,
+                beats=beats)
+
+
+def _beat_map(b: _Node) -> tuple:
+    """A beat map, {copies, lane}: (copy strides, lane stride)."""
+    strides, lane = b.get('copies', list), b.get('lane', int)
+    if not strides or any(not isinstance(x, int) or isinstance(x, bool) or x < 0
+                          for x in strides) or lane < 0:
+        raise CfgTypeError(b.file, b.at,
+            f'{b.value}: a beat map is copies (a stride of 0 or more per copy level) and '
+            'lane (0 or more)')
+    return (tuple(strides), lane)
 
 
 def _unit(node: _Node) -> Unit:
@@ -1157,16 +1199,27 @@ def _unit(node: _Node) -> Unit:
             raise CfgTypeError(node.file, f'{node.where("scalars")}.{s}',
                 f'{dtype!r}: a scalar is at the opType, {op_type}')
     csrs = [_csr(c) for c in node.nodes('csrs')]
-    holds = bool(csrs) and csrs[-1].name == HOLD_BEATS and csrs[-1].pin is None
-    own = [c for c in csrs[:len(csrs) - holds] if c.pin is None]
-    if HOLD_BEATS in [c.name for c in csrs[:len(csrs) - holds]]:
+    # its <PORT>_TYPE CSRs, the last ones (checked against its ports below)
+    typed = len(csrs)
+    while typed and csrs[typed - 1].pin is None and csrs[typed - 1].name.endswith(TYPE_SUFFIX):
+        typed -= 1
+    types, csrs_before = csrs[typed:], csrs[:typed]
+    holds = (bool(csrs_before) and csrs_before[-1].name == HOLD_BEATS
+             and csrs_before[-1].pin is None)
+    own = [c for c in csrs_before[:len(csrs_before) - holds] if c.pin is None]
+    if HOLD_BEATS in [c.name for c in csrs_before[:len(csrs_before) - holds]]:
         raise CfgSlotError(node.file, node.where('csrs'),
-            f'{[c.name for c in csrs]}: HOLD_BEATS is a unit\'s last CSR, after its scalars\'')
+            f'{[c.name for c in csrs]}: HOLD_BEATS is a unit\'s last CSR, after its scalars\', '
+            'but for its <PORT>_TYPE ones')
+    if any(c.pin is None and c.name.endswith(TYPE_SUFFIX) for c in csrs_before):
+        raise CfgSlotError(node.file, node.where('csrs'),
+            f'{[c.name for c in csrs]}: the <PORT>_TYPE CSRs are a unit\'s last, after its '
+            'HOLD_BEATS')
     for i, c in enumerate(csrs):
-        if c.access != 'rw' or (c.pin is None and c.name not in UNIT_RW):
+        if c.access != 'rw' or (c.pin is None and c.name not in UNIT_RW and i < typed):
             raise CfgTargetError(node.file, f'{node.where("csrs")}[{i}]',
-                f'{c.name} ({c.access}): the unit CSRs modelled are {", ".join(UNIT_RW)} and its '
-                'scalars\' (rw)')
+                f'{c.name} ({c.access}): the unit CSRs modelled are {", ".join(UNIT_RW)}, its '
+                'scalars\' and its <PORT>_TYPE ones (rw)')
     want = [(n, w, s) for s, dtype in scalars.items() for n, w in scalar_csrs(s, dtype)]
     got = [(c.name, c.width, c.pin) for c in csrs if c.pin is not None]
     if got != want or csrs[:len(own)] != own:
@@ -1204,6 +1257,7 @@ def _unit(node: _Node) -> Unit:
                 raise CfgSlotError(node.file, f'{node.where("ports")}.{key}',
                     f"gen.beat: unit {name}: port {key}'s beat map {x.beat} leaves gaps in the "
                     'beat; each position takes one element')
+    _check_dtypes(node, name, unit_ports, copies, types)
     carried = [k for k, x in unit_ports.items() if x.carry]
     mine = (['JOB_BEATS'] if fold and t is None else []) + (['ROWS'] if rows > 1 else []) + (
         ['CARRY'] if carried else [])
@@ -1263,6 +1317,48 @@ def _unit(node: _Node) -> Unit:
     return Unit(name=name, brm=node.get('brm', str), datapath=datapath,
                 ports=unit_ports, op_type=op_type, params=dict(params.value), latency=latency,
                 ii=ii, csrs=csrs, span=span, scalars=dict(scalars), copies=tuple(copies))
+
+
+def _check_dtypes(node: _Node, name: str, ports: dict, copies: list, types: list):
+    """A unit's ports of several types (dtypes) and their <PORT>_TYPE CSRs (types, the unit's
+    last CSRs): such a port is no broadcast, held port or seed and has no slicer or packer; on
+    a copied unit it has a beat map per type (beats), the first its beat; every type's beat is
+    whole 64-bit words, at most its widest's; one <PORT>_TYPE per such port, in port order."""
+    for key, x in ports.items():
+        where = f'{node.where("ports")}.{key}'
+        if x.dtypes is None:
+            if x.beats is not None:
+                raise CfgSlotError(node.file, where, f'gen.dtypes: unit {name}: port {key} has '
+                    'beats but no dtypes; a beat map per type goes with a port of several types')
+            continue
+        excluded = [what for flag, what in ((x.d_in > 1, f'd_in {x.d_in}'),
+                                            (x.d_out > 1, f'd_out {x.d_out}'),
+                                            (x.broadcast, 'a broadcast'), (x.hold, 'held'),
+                                            (key == SEED, 'a seed')) if flag]
+        if excluded:
+            raise CfgTargetError(node.file, where, f'gen.dtypes: unit {name}: port {key} of '
+                f'types {list(x.dtypes)} is {", ".join(excluded)}; a port of several types has '
+                'no slicer or packer and is no broadcast, held port or seed')
+        if not copies and x.beats is not None:
+            raise CfgSlotError(node.file, where, f'gen.dtypes: unit {name}: port {key} has '
+                'beats but its unit no copies; its lanes are its elements at every type')
+        if copies and (x.beats is None or len(x.beats) != len(x.dtypes) or x.beats[0] != x.beat
+                       or any(len(b[0]) != len(copies) for b in x.beats)):
+            raise CfgSlotError(node.file, where, f'gen.dtypes: unit {name}: port {key} needs '
+                f'beats, a beat map per type of {list(x.dtypes)}, each with one stride per copy '
+                f'level ({list(copies)}), the first its beat {x.beat}')
+        widest = (max(x.positions(copies)) + 1) * x.width
+        for t, b in zip(x.dtypes, x.beats or [None] * len(x.dtypes)):
+            bits = (max(x.positions(copies, b)) + 1) * DTYPES[t][0]
+            if bits % 64 or bits > widest:
+                raise CfgSlotError(node.file, where, f'gen.dtypes: unit {name}: port {key}\'s '
+                    f'beat at {t} is {bits / 64:g} 64-bit words; each type\'s beat is whole '
+                    f'words, at most its widest\'s {widest / 64:g}')
+    want = [type_csr(k, x.dtypes) for k, x in ports.items() if x.dtypes is not None]
+    if [(c.name, c.width) for c in types] != want:
+        raise CfgSlotError(node.file, node.where('csrs'), f'gen.dtypes: unit {name}: its CSRs '
+            f'{[c.name for c in types]} after its HOLD_BEATS, but its ports of several types '
+            f'take the CSRs (name, width) {want}, the unit\'s last, in port order')
 
 
 def _link(node: _Node) -> Link:
@@ -1596,6 +1692,20 @@ def _check_links(node: _Node, acc: Accelerator):
             raise CfgSlotError(node.file, node.where('groups'),
                 f"group {g.name}'s JOBS CSRs {g.jobs}: its chains {g.chains()} take {want}, "
                 'one per chain in the order of their sinks')
+        # a port of several types is its own reader's or writer's alone
+        on_link = {e for k in g.links for e in (k.from_, k.to)}
+        forked = {x for f in acc.forks for x in f}
+        tapped = {t for h in g.halos for t in h.taps}
+        for u in g.units:
+            for key, p in u.ports.items():
+                end = f'{u.name}.{key}'
+                where = ('on a link' if end in on_link else 'forked' if end in forked
+                         else 'a halo\'s tap' if end in tapped else None)
+                if p.dtypes is not None and where is not None:
+                    raise CfgTargetError(node.file, node.where('groups'),
+                        f'gen.dtypes: accelerator {acc.name}: port {end} of types '
+                        f'{list(p.dtypes)} is {where}; a port of several types is an outer '
+                        'port of its own reader or writer')
         for u in g.units:
             if u.seeded and f'{u.name}.{SEED}' in linked:
                 raise CfgTargetError(node.file, node.where('groups'),
@@ -1861,11 +1971,18 @@ def _check_description(acc: _Node, slot: AccSlot):
                 if len(ports) != len(channels):
                     fail(f'{at}.{key}', f'{ports}, but set {s.name}\'s streamer has '
                          f'{len(channels)} {mover}: one port each, in order')
+                flags = s.streamer.get(mover, {}).get('configurable_channel', [])
                 for i, entry in enumerate(ports):
                     why = _port_words(accelerator, entry, key == 'outputs', channels[i],
                                       f"set {s.name}'s {mover}[{i}]")
                     if why is not None:
                         fail(f'{at}.{key}[{i}]', why)
+                    unit, _, name = entry.partition('.')
+                    dtypes = accelerator.unit(unit).ports[name].dtypes
+                    if dtypes is not None and not (i < len(flags) and flags[i]):
+                        fail(f'{at}.{key}[{i}]', f'{entry} has the types {list(dtypes)}, but '
+                             f"set {s.name}'s {mover}[{i}] has no configurable_channel: a "
+                             "narrower type's task turns its first channels on alone")
         if s.num_rw_csr != accelerator.num_rw:
             fail(s.key('snax_num_rw_csr'), f'{s.num_rw_csr}, but accelerator '
                  f'{accelerator.name} has {accelerator.num_rw} read-write CSRs')
@@ -1962,6 +2079,12 @@ def _check_shared_set(acc: _Node, at: str, s: StreamerSet, accelerator: Accelera
                               f'its user entry on {m.name}')
             if why is not None:
                 fail(f'{where}.users[{i}]', why)
+            unit, _, name = user.port.partition('.')
+            dtypes = accelerator.unit(unit).ports[name].dtypes
+            if dtypes is not None and not m.masked:
+                fail(f'{where}.users[{i}]', f'{user.port} has the types {list(dtypes)}, but '
+                     f"{m.name} is not masked (configurable_channel): a narrower type's task "
+                     'turns its first channels on alone')
 
 
 def _core(core: _Node) -> Core:

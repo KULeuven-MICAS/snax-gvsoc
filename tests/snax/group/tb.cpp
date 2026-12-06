@@ -52,7 +52,9 @@
 // halo's pop, and each cycle's load is compared. A copy case (copies, lanes, beat, feed and
 // result lines) runs each unit as a SnaxCopies, a datapath per copy routed by the beat maps,
 // its links a buffer per copy, each outer input its fed beats (a sliced one through a slicer
-// per channel), and compares each push with its result beat.
+// per channel), and compares each push with its result beat. A port of several types (dtypes,
+// tbeat and task lines) goes through its SnaxRetyper at the task's type: its feed and result
+// beats are of that type, the unit's beats of its widest.
 //
 //   tb CASE...
 //
@@ -134,6 +136,11 @@ struct Case
     std::map<int, std::vector<int>> beat_out;
     std::map<std::pair<int, int>, std::vector<int64_t>> feeds;
     std::map<int, std::vector<int64_t>> results;
+    // ports of several types, (unit, outer input J or -1 the output): their types, widest
+    // first, each narrower type's beat map (by its index), and the task's type
+    std::map<std::pair<int, int>, std::vector<SnaxType>> dtypes;
+    std::map<std::pair<int, int>, std::map<int, std::vector<int>>> tbeats;
+    std::map<std::pair<int, int>, int> task;
 };
 
 // A dtype's element type, NumPy's name; width 0 when it is none
@@ -588,6 +595,51 @@ static bool parse(const std::string &path, Case &c)
                 c.beat_out[k] = v;
             }
         }
+        else if (key == "dtypes" || key == "tbeat" || key == "task")
+        {
+            // dtypes U in J T... | dtypes U out T...; tbeat U in J K S... lane L | tbeat U out
+            // K S... lane L; task U in J K | task U out K
+            std::string name, dir, w;
+            int j = -1;
+            ok = (bool)(ss >> name >> dir) && (dir == "in" || dir == "out") && !c.copies.empty();
+            if (ok && dir == "in")
+            {
+                ok = (bool)(ss >> j) && j >= 0;
+            }
+            int k = unit_index(c, name);
+            ok = ok && k >= 0 && j < c.units[k].inputs;
+            std::pair<int, int> port = {k, j};
+            if (ok && key == "dtypes")
+            {
+                std::vector<SnaxType> &v = c.dtypes[port];
+                while (ok && ss >> w)
+                {
+                    v.push_back(dtype_of(w));
+                    ok = v.back().width > 0;
+                }
+                ok = ok && v.size() >= 2;
+            }
+            else if (ok && key == "tbeat")
+            {
+                int t = -1, lane = -1;
+                std::vector<int> v;
+                ok = (bool)(ss >> t) && t >= 1;
+                while (ok && ss >> w && w != "lane")
+                {
+                    v.push_back(atoi(w.c_str()));
+                }
+                ok = ok && w == "lane" && ss >> lane && lane >= 0 && v.size() == c.copies.size();
+                v.push_back(lane);
+                if (ok)
+                {
+                    c.tbeats[port][t] = v;
+                }
+            }
+            else if (ok)
+            {
+                ok = (bool)(ss >> c.task[port]) && c.task[port] >= 0;
+            }
+        }
         else if (key == "feed")
         {
             // feed U J V...: outer input J's beats, element by element
@@ -970,14 +1022,15 @@ struct CopyRun
     std::vector<size_t> pushed;                              // per unit, its outer pushes
     struct Chan
     {
-        size_t unit;
-        int input;
-        int col;
-        int bits;                       // a slice's
+        size_t unit = 0;
+        int input = 0;
+        int col = 0;
+        int bits = 0;                   // a slice's
         std::vector<SnaxSlicer> s;      // one a channel
         size_t taken = 0;
     };
     std::vector<Chan> chans;            // per sliced input, the case's din order
+    std::map<std::pair<int, int>, SnaxRetyper> retypers;    // per typed port (Case::dtypes)
 };
 
 static std::string words_hex(const std::vector<uint64_t> &w)
@@ -1089,6 +1142,47 @@ static std::unique_ptr<CopyRun> copy_datapaths(const Case &c, const SnaxGroupRul
                 printf("%s: unit %s: %s\n", c.name.c_str(), u.name.c_str(), why.c_str());
                 return nullptr;
             }
+        }
+        // NB (D229): a typed port's retyper, type 0's map its beat, the others' its tbeat lines
+        for (int o = -1; o < u.inputs; o++)
+        {
+            auto d = c.dtypes.find({(int)k, o});
+            if (d == c.dtypes.end())
+            {
+                continue;
+            }
+            if (o < 0 && b == c.beat_out.end())
+            {
+                return nullptr;
+            }
+            bool seed = u.seed && o == u.inputs - 1;
+            int j = o < 0 ? -1 : seed ? (int)t.in.size() - 1 : o;
+            const SnaxCopyPort &port = j < 0 ? out : ins[j];
+            std::vector<std::vector<int>> maps = {j < 0 ? b->second : c.beat_in.at({(int)k, o})};
+            for (size_t x = 1; x < d->second.size(); x++)
+            {
+                auto m = c.tbeats.find({(int)k, o});
+                if (m == c.tbeats.end() || !m->second.count(x))
+                {
+                    printf("%s: unit %s port %d: no tbeat for type %ld\n", c.name.c_str(),
+                        u.name.c_str(), o, (long)x);
+                    return nullptr;
+                }
+                maps.push_back(m->second.at(x));
+            }
+            SnaxRetyper r;
+            std::string why = d->second[0].width != port.type.width ||
+                d->second[0].is_signed != port.type.is_signed ? "its widest type is not its own"
+                : r.configure(d->second, maps, c.copies, port.lanes,
+                    snax_beat_words(port.elements(), port.type));
+            auto task = c.task.find({(int)k, o});
+            if (!why.empty() || task == c.task.end() || task->second >= (int)d->second.size())
+            {
+                printf("%s: unit %s port %d: %s\n", c.name.c_str(), u.name.c_str(), o,
+                    why.empty() ? "no task of its types" : why.c_str());
+                return nullptr;
+            }
+            run->retypers[{(int)k, o}] = r;
         }
         run->g->units.emplace_back(new SnaxCopies(std::move(each), ins, out));
     }
@@ -1219,6 +1313,17 @@ static std::string copy_cycle(const Case &c, CopyRun &r, const SnaxGroupRule::St
                     ch->taken++;
                 }
             }
+            else if (moves && r.retypers.count({(int)k, o}))
+            {
+                // the reader's beat at the task's type, the unit's at its widest
+                const SnaxRetyper &rt = r.retypers.at({(int)k, o});
+                size_t tt = c.task.at({(int)k, o});
+                std::vector<uint64_t> read = pack_beat(feed, r.moved[k][o]++ * rt.words_of(tt) *
+                    64 / rt.types[tt].width, rt.words_of(tt) * 64 / rt.types[tt].width,
+                    rt.types[tt]);
+                read.resize(rt.words, 0);
+                rt.widen(read.data(), tt, r.cur[k][o].data());
+            }
             else if (moves)
             {
                 r.cur[k][o] = pack_beat(feed, r.moved[k][o]++ * elems, elems, type);
@@ -1238,10 +1343,22 @@ static std::string copy_cycle(const Case &c, CopyRun &r, const SnaxGroupRule::St
         int elems = beat_elements(c.copies, c.beat_out.at(k), snax_seed_lanes(
             c.units[k].datapath, t.lanes));
         std::vector<uint64_t> want = pack_beat(res->second, r.pushed[k] * elems, elems, t.out);
-        if (r.g->out(k) != want || (r.pushed[k] + 1) * elems > res->second.size())
+        std::vector<uint64_t> got = r.g->out(k);
+        auto typed = r.retypers.find({(int)k, -1});
+        if (typed != r.retypers.end())
+        {
+            // the writer's beat at the task's type, from the unit's widest
+            const SnaxRetyper &rt = typed->second;
+            size_t tt = c.task.at({(int)k, -1});
+            elems = rt.words_of(tt) * 64 / rt.types[tt].width;
+            want = pack_beat(res->second, r.pushed[k] * elems, elems, rt.types[tt]);
+            want.resize(rt.words, 0);
+            rt.narrow(r.g->out(k).data(), tt, got.data());
+        }
+        if (got != want || (r.pushed[k] + 1) * elems > res->second.size())
         {
             why += c.units[k].name + ": push " + std::to_string(r.pushed[k]) + " is " +
-                words_hex(r.g->out(k)) + ", its copies' results " + words_hex(want) +
+                words_hex(got) + ", its copies' results " + words_hex(want) +
                 "; ";
         }
         r.pushed[k]++;

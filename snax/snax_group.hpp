@@ -166,6 +166,21 @@
 // busy cycles, so the word shows the cycle after (the RTL's registered
 // output). A run's start drops what it holds.
 //
+// SnaxRetyper: a port of several types over its tasks (accelerator.json's
+// dtypes, widest first), between its streamer and its unit, which is built at
+// the widest type and always works on its beat. Per type t (width w_t) a map
+// gives each (copy, lane) its element pos_t(c, l) of the beat (a copied
+// unit's beat map of that type, else lane l), element e being bits
+// [e * w_t, (e + 1) * w_t) of the beat's words. The widest type's beat is the
+// port's words; a narrower type's the first ceil(elements * w_t / 64) of them.
+// With the task's type t (its <PORT>_TYPE, constant through a run): t = 0
+// passes the beat unchanged; an input's t > 0 makes the unit's beat from the
+// streamer's, element pos_0(c, l) the element pos_t(c, l) sign- or
+// zero-extended, every other element 0 (widen); an output's makes the
+// writer's beat from the unit's, element pos_t(c, l) the low w_t bits of
+// element pos_0(c, l), the words past the type's own 0 (narrow). No register
+// and no cycle of its own: wires, as snax_broadcast.
+//
 // snax_broadcast: a broadcast input's wires, on an input of a datapath
 // whose lanes compute on their own (SimdLanes, Mac): its reader, or its slicer
 // sized by one lane (d_in = 64 / width), gives one lane a beat, and each of the
@@ -1310,6 +1325,105 @@ inline SnaxCopyPort snax_copy_port(const std::vector<int> &copies, SnaxType type
     }
     return p;
 }
+
+
+// The retyper of a port of several types (module doc): its types, widest first, and per type
+// each (copy, lane)'s element, copy-major; words, the widest beat's
+struct SnaxRetyper
+{
+    std::vector<SnaxType> types;
+    std::vector<std::vector<int>> pos;
+    int words = 0;
+
+    // types widest first and per type its beat map ([strides..., lane] on a copied unit, with
+    // copies its levels; none without, lane l element l), lanes a copy's, words the port's: ""
+    // or why they cannot be one port's (widths not strictly decreasing, mixed signedness, a
+    // type's beat not whole words or past the widest's)
+    std::string configure(const std::vector<SnaxType> &types,
+        const std::vector<std::vector<int>> &maps, const std::vector<int> &copies, int lanes,
+        int words)
+    {
+        this->types = types;
+        this->words = words;
+        this->pos.clear();
+        if (types.size() < 2 || (!copies.empty() && maps.size() != types.size()))
+        {
+            return "two types or more, with copies a beat map per type";
+        }
+        for (size_t t = 0; t < types.size(); t++)
+        {
+            if (t > 0 && (types[t].width >= types[t - 1].width ||
+                types[t].is_signed != types[0].is_signed))
+            {
+                return "widths strictly decreasing, all signed or all unsigned";
+            }
+            if (copies.empty())
+            {
+                this->pos.push_back(snax_beat_positions({}, {}, 1, lanes));
+            }
+            else if (maps[t].size() != copies.size() + 1)
+            {
+                return "a beat map per type: a stride per copy level and the lane's";
+            }
+            else
+            {
+                this->pos.push_back(snax_beat_positions(copies, std::vector<int>(maps[t].begin(),
+                    maps[t].end() - 1), maps[t].back(), lanes));
+            }
+            int bits = (*std::max_element(this->pos[t].begin(), this->pos[t].end()) + 1) *
+                types[t].width;
+            if (bits % 64 || bits > 64 * words || (t == 0 && bits != 64 * words))
+            {
+                return "type " + std::to_string(t) + "'s beat is " + std::to_string(bits) +
+                    " bits; each type's is whole words, the widest's the port's " +
+                    std::to_string(words);
+            }
+        }
+        return "";
+    }
+
+    // The words of type t's beat: the first of the port's
+    int words_of(size_t t) const
+    {
+        return (*std::max_element(this->pos[t].begin(), this->pos[t].end()) + 1) *
+            this->types[t].width / 64;
+    }
+
+    // NB (D229): an input's retyper, the streamer's beat of type t to the unit's widest one
+    void widen(const uint64_t *in, size_t t, uint64_t *out) const
+    {
+        if (t == 0)
+        {
+            std::copy(in, in + this->words, out);
+            return;
+        }
+        std::fill(out, out + this->words, 0);   // snax_lane_set ORs into a word
+        const SnaxType &w = this->types[0], &n = this->types[t];
+        for (size_t i = 0; i < this->pos[0].size(); i++)
+        {
+            // a shared element (stride 0) is set by each of its (copy, lane)s, one value
+            snax_lane_set(out, w.width, this->pos[0][i],
+                snax_lane_cast(snax_lane_get(in, n.width, this->pos[t][i]), n, w));
+        }
+    }
+
+    // NB (D229): an output's retyper, the unit's widest beat to the writer's of type t
+    void narrow(const uint64_t *in, size_t t, uint64_t *out) const
+    {
+        if (t == 0)
+        {
+            std::copy(in, in + this->words, out);
+            return;
+        }
+        std::fill(out, out + this->words, 0);
+        const SnaxType &w = this->types[0], &n = this->types[t];
+        for (size_t i = 0; i < this->pos[0].size(); i++)
+        {
+            snax_lane_set(out, n.width, this->pos[t][i],
+                snax_lane_get(in, w.width, this->pos[0][i]));
+        }
+    }
+};
 
 
 // SnaxGroupDatapaths: a group's datapaths (snax_datapath.hpp) wired as the
