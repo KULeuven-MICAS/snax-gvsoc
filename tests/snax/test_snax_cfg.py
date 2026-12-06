@@ -1925,7 +1925,7 @@ def typed_matmul(folder: Path, edit=None) -> Path:
 
 
 class Types(unittest.TestCase):
-    """A port of several types over its tasks (dtypes, D229): typed_matmul's accepted form, then
+    """A port of several types over its tasks (dtypes): typed_matmul's accepted form, then
     each form snax-forge's generator does not write, refused."""
 
     def setUp(self):
