@@ -51,6 +51,9 @@ One folder per integration feature (snax-forge's D195), each at the smallest siz
 | `pwconv2d_int_v2` | the pointwise on the inner array at 12 pixels, 16 → 16 channels: `mul` → `sum` → `requant` copied 8 × 8 (pixels, then output channels) with 8 lanes along the input channels; 12 pixels on 8 copies, so the last tile's 4 pad copies read pads and write into the padding; the bias a broadcast seed (`{[0, 1], 0}`), the requant linked and copied alike |
 | `ds_cnn_v1` | keyword spotting's whole model at 3 × 2 pixels, 16 channels, 12 classes: five accelerators in five streamer sets (`conv` in the column form, `dw1` the depthwise, `pw1` the pointwise copied 2 × 8, `pool` a `LaneAccumulate` int8 → int32 of 8 lanes with its requant linked, `fc` a seeded dot of 8); `dw1` and `pw1` each run four layers in turn (eleven tasks), the activations through L1, the padded buffers `pa` and `pb` loaded before their first write since the depthwise reads their border |
 | `ds_cnn_v1_1` | `ds_cnn_v1`'s five groups on one accelerator `kws`, one streamer set whose four movers they share by `PORT_MUX_SEL`: reader 0 is 1 × 3 × 3 words (the depthwise's window), reader 1 1 × 3 × 3, reader 2 4, writer 0 2; a user of other bounds (the conv's seed of 8 words, the pool's 1) is a run of words laid on the mover's dimensions with nested strides and `ENABLED_CHANNEL` on its first channels |
+| `conv2d_int_v1_1` | `conv2d_int_v1` with the bias held (D226): the `Mac`'s seed of 16 int32 lanes read in 4 parts of 2 words (`seed_parts`, its reader's 2 channels) into a register, one load for the run's 6 jobs (`SEED_JOBS`) |
+| `ds_cnn_v1_2_held` | `ds_cnn_v1_2` at `C_d = 2`, `B_w = 2`: the conv at 8 lanes in two lane tiles, its held bias 2 parts a load, two loads of 6 jobs each (JOBS 12) |
+| `ds_cnn_v1_3` | `ds_cnn_v1_1`'s shared set with the conv's bias held: its seed a run of words on a shared mover (D222), 2 parts, one load |
 
 ## Refreshing a folder
 

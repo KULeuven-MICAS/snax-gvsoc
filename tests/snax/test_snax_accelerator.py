@@ -389,6 +389,21 @@ class Built(unittest.TestCase):
                          cls(None, "snax_acc0").components["group_bicg_types"].properties)
 
 
+    def test_a_held_seed(self):
+        """forge/conv2d_int_v1_1: the Mac's seed held in 4 parts, its reader's beat 2 words
+        (seed_parts to SnaxGroup); the shell's SEED_JOBS after JOB_BEATS; seed_parts only on
+        such a unit."""
+        cfg = snax_cfg.load(Path(__file__).resolve().parents[2] / "forge" / "conv2d_int_v1_1" /
+                            "snax_forge.hjson")
+        (slot,) = cfg.cores[0].accelerators
+        cls = snax_accelerator.SnaxAccelerator.for_slot(slot, 131072)
+        acc = cls(None, "snax_acc0")
+        mac, requant = acc.components["group_conv"].properties["units"]
+        self.assertEqual((mac["seed"], mac["seed_parts"], mac["carry"]), (2, 4, False))
+        self.assertNotIn("seed_parts", requant)
+        self.assertEqual(acc.components["shell_conv"].properties["csrs"],
+                         ["START", "JOBS", "JOB_BEATS", "SEED_JOBS"])
+
     def test_halos(self):
         """The row blur's halo: its later taps "" among its inputs, the halo's taps by
         index and H, on its reader (sliced at one lane) or behind gray's link; halos only on

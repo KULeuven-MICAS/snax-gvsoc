@@ -72,6 +72,14 @@
 //                                   unit's own output: taken every job, its
 //                                   value given as 0 while the job is below
 //                                   CARRY, from the start; absent, false
+//                seed_parts         optional: its seed is held, P parts
+//                                   a load, each a beat of the seed's words
+//                                   / P (its reader's channels) into part p's
+//                                   words of a register of the seed's beat,
+//                                   loaded before the first of every
+//                                   SEED_JOBS jobs (from the start) and kept
+//                                   (snax_group.hpp's rule); never carried,
+//                                   a bank's, copied or sliced; absent, 0
 //                op                 SimdLanes' op (add ... max, axpby,
 //                                   axpbypcz, requant or threshold); a
 //                                   fold's add
@@ -130,7 +138,8 @@
 //                  unit order, 32-bit words (a group without one: the JOBS and a
 //                  word 1, as SnaxShell sends it), then per unit in unit order
 //                  its ROWS (a bank's: 1 to rows, dividing its T), its CARRY (a
-//                  carried seed's) and its scalars' words, in CSR order, the
+//                  carried seed's), its SEED_JOBS (a held seed's, 1 or more) and
+//                  its scalars' words, in CSR order, the
 //                  scalars setting their slots; refused (DENIED, after a
 //                  warning) while busy. A JOBS or any T 0 (the empty run, which
 //                  the shell never sends) is answered and ignored; a firing
@@ -215,6 +224,8 @@ private:
         long word_id = -1;
         bool broadcast = false;
         bool hold = false;      // held for a bank row: moved on the rule's take
+        int parts = 0;          // a held seed's parts P: moved on the rule's pop, into reg
+        std::vector<uint64_t> reg;  // a held seed's register: the seed's beat, P beats long
         int halo = -1;          // a halo's source: moved (or popped) on the halo's pop
         SnaxType type = {64, true};
         int lanes = 1;
@@ -252,6 +263,8 @@ private:
     std::vector<int> bank_rows;         // per unit: its bank's rows R, 1 without
     std::vector<bool> carried;          // per unit: its seed is carried
     std::vector<uint32_t> carry_jobs;   // per unit: its CARRY, from the start
+    std::vector<int> seed_parts;        // per unit: its held seed's parts P, 0 unheld
+    std::vector<uint32_t> seed_jobs;    // per unit: its held seed's SEED_JOBS, from the start
     // per unit, its slots read from CSRs, each (slot, words), in CSR order
     std::vector<std::vector<std::pair<std::string, int>>> scalars;
     size_t scalar_words = 0;            // their words, summed: a start's last ones
@@ -425,8 +438,16 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             this->trace.fatal("Property %s.carry: true, but the unit has no seed; a carried "
                 "port is a fold's seed: carry false, or give the unit its seed\n", w.c_str());
         }
+        js::Config *parts_prop = u->get("seed_parts");
+        int parts = parts_prop ? this->props.as_int(parts_prop, w + ".seed_parts") : 0;
+        if (parts < 0 || (parts > 0 && (seed == -1 || carry || p.rows > 1 || !copies.empty())))
+        {
+            this->trace.fatal("Property %s.seed_parts: %d; a held seed is a seed in one part or "
+                "more, not carried, a bank's or a copied unit's\n", w.c_str(), parts);
+        }
         this->bank_rows.push_back(p.rows);
         this->carried.push_back(carry);
+        this->seed_parts.push_back(parts);
         bool held = false;
         for (size_t i = 0; i < ins.size(); i++)
         {
@@ -499,6 +520,13 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             }
             int words = d_in > 1 ? channels : copies.empty() ? snax_words(lanes,
                 p.in_types.back()) : snax_beat_words(elems, p.in_types.back());
+            int seed_parts = is_seed ? parts : 0;
+            if (seed_parts > 0 && (d_in > 1 || words % seed_parts))
+            {
+                this->trace.fatal("Property %s.seed_parts: %d, but the seed's beat is %d words, "
+                    "d_in %d; a held seed's parts split its words evenly, unsliced\n", w.c_str(),
+                    seed_parts, words, d_in);
+            }
             size_t x = std::find(in_names.begin(), in_names.end(), port) - in_names.begin();
             if (x < at)
             {
@@ -524,7 +552,10 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             o.name = port;
             o.units = {k};
             o.seed = is_seed;
-            o.words = words;
+            // NB (D226): a held seed's reader moves one part a beat, its register the whole
+            o.parts = seed_parts;
+            o.reg.assign(seed_parts ? words : 0, 0);
+            o.words = seed_parts ? words / seed_parts : words;
             o.slicers.assign(channels, SnaxSlicer());
             for (SnaxSlicer &x : o.slicers)
             {
@@ -646,6 +677,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         c.seeded = p.seed;
         c.rows = p.rows;
         c.held = held;
+        c.seed_parts = parts;
         if (c.latency != dp->latency || c.ii != 1 || c.span != dp->span)
         {
             this->trace.fatal("Property %s.latency, ii, span: %d, %d, %d; %s is %d, 1, %d\n",
@@ -1019,6 +1051,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
     this->holds.assign(units.size(), true);
     this->halo_in.assign(halos.size(), true);
     this->carry_jobs.assign(units.size(), 0);
+    this->seed_jobs.assign(units.size(), 1);
     this->room.assign(units.size(), true);
     this->outer.assign(units.size(), {});
     for (size_t k = 0; k < units.size(); k++)
@@ -1026,7 +1059,8 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         for (size_t i : this->unit_ins[k])
         {
             OuterIn &o = this->in_itf[i];
-            this->outer[k].push_back(o.broadcast && !o.copied ? o.wide.data() : o.beat.data());
+            this->outer[k].push_back(o.parts ? o.reg.data() : o.broadcast && !o.copied ?
+                o.wide.data() : o.beat.data());
         }
     }
     this->csr_base = this->props.int_prop(this->get_js_config(), "csr_base", "");
@@ -1131,17 +1165,18 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
         open += t == 0;
     }
     size_t nb_jobs = _this->out_itf.size();
-    size_t unit_words = _this->scalar_words;    // ROWS, CARRY and the scalars, per unit
+    size_t unit_words = _this->scalar_words;    // ROWS, CARRY, SEED_JOBS, the scalars
     for (size_t k = 0; k < _this->fixed_t.size(); k++)
     {
-        unit_words += (_this->bank_rows[k] > 1) + _this->carried[k];
+        unit_words += (_this->bank_rows[k] > 1) + _this->carried[k] +
+            (_this->seed_parts[k] > 0);
     }
     size_t words = nb_jobs + (open ? open : 1) + unit_words;
     if (!req->get_is_write() || req->get_size() != 4 * words)
     {
         _this->trace.force_warning("Unexpected access on ctrl (size: %ld, is_write: %d): a "
             "start is a write of %ld words, a JOBS per output and each fold's JOB_BEATS (or "
-            "1), then each unit's ROWS, CARRY and scalars'\n", req->get_size(),
+            "1), then each unit's ROWS, CARRY, SEED_JOBS and scalars'\n", req->get_size(),
             req->get_is_write(), words);
         return vp::IO_REQ_INVALID;
     }
@@ -1179,6 +1214,16 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
         {
             _this->carry_jobs[k] = w[next++];
         }
+        // NB (D226): a held seed's SEED_JOBS, the jobs one load seeds
+        if (_this->seed_parts[k] > 0)
+        {
+            _this->seed_jobs[k] = w[next++];
+            if (_this->seed_jobs[k] < 1)
+            {
+                _this->trace.fatal("Start at cycle %ld: unit %ld's SEED_JOBS 0; a held seed's "
+                    "load seeds one job or more\n", cycle, k);
+            }
+        }
         for (const std::pair<std::string, int> &slot : _this->scalars[k])
         {
             uint64_t bits = w[next] | (slot.second == 2 ? (uint64_t)w[next + 1] << 32 : 0);
@@ -1197,7 +1242,7 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
         }
     }
 
-    switch (_this->rule.start(cycle, jobs, ts, rows))
+    switch (_this->rule.start(cycle, jobs, ts, rows, _this->seed_jobs))
     {
         case SnaxGroupRule::REFUSED:
             _this->trace.force_warning("Start (shell CSRs from %d) refused at cycle %ld: busy\n",
@@ -1339,14 +1384,16 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
         // pop. A broadcast's beat goes to all its unit's lanes. A held input's beat stays until
         // its next take: the register of its element's width that keeps it for the row. A
         // halo's source moves (or pops) on the halo's pop: its fill's and its firings' loads
-        // while the stream has beats, none in the flush.
+        // while the stream has beats, none in the flush. A held seed's beat moves on the
+        // rule's pop, one part into its register, which the unit reads on every job's first
+        // firing.
         std::string beats, values;
         bool traced = _this->ev.beats.get_active();
         for (OuterIn &o : _this->in_itf)
         {
             size_t k = o.units[0];
-            bool moved = o.halo >= 0 ? step.halos[o.halo].pop : o.seed ? step.units[k].seed
-                : o.hold ? step.units[k].take : step.units[k].fire;
+            bool moved = o.halo >= 0 ? step.halos[o.halo].pop : o.parts ? step.units[k].pop
+                : o.seed ? step.units[k].seed : o.hold ? step.units[k].take : step.units[k].fire;
             bool sliced = o.slicers[0].d_in > 1;
             bool open = sliced && o.slicers[0].open(moved);
             o.id = -1;
@@ -1366,6 +1413,12 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
                 _this->move(o.itf, false, o.beat.data(), o.words);
                 o.id = snax_arg_get(&_this->beat_req, SNAX_ARG_TAG) == SNAX_TAG_BEAT
                     ? (long)snax_arg_get(&_this->beat_req, SNAX_ARG_ID) : -1L;
+            }
+            // NB (D226): a held seed's part p fills words [p k, (p + 1) k) of its register
+            if (moved && o.parts)
+            {
+                std::copy(o.beat.begin(), o.beat.end(), o.reg.begin() +
+                    step.units[k].part * o.words);
             }
             // NB (D192): a carried seed's beat is taken every job, its value 0 before CARRY
             if (moved && o.seed && _this->carried[k] && step.units[k].job < _this->carry_jobs[k])
@@ -1394,7 +1447,8 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
             if (traced && head.fire)
             {
                 snax_join(beats, std::to_string(o.id));
-                snax_join(values, snax_words_text(o.beat.data(), o.beat.size()));
+                snax_join(values, o.parts ? snax_words_text(o.reg.data(), o.reg.size())
+                    : snax_words_text(o.beat.data(), o.beat.size()));
             }
         }
         if (head.fire)

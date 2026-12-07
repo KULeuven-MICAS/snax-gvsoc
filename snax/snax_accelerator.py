@@ -56,7 +56,7 @@ from its CSRs (scalars, each [slot, words]); d_out, its outer output's results p
 word (1 unless packed); d_in, per input its pops per 64-bit word (1 unless sliced);
 broadcast, per input whether its reader's one lane goes to all lanes; hold, per input
 whether it is read once a bank row and kept; rows, a Mac's bank rows (1 without); carry,
-whether its seed is carried; a copied unit's copies (its levels' counts), beats (per input
+whether its seed is carried; seed_parts, a held seed's parts (absent unheld); a copied unit's copies (its levels' counts), beats (per input
 its beat map, its copy strides then its lane stride, [] for one a link feeds) and out_beat
 (its output's, [] when linked); its links as edges, each
 {from, to, to_input, depth}:
@@ -198,6 +198,9 @@ def group_units(accelerator, group) -> tuple:
             'broadcast': [p.broadcast for p in in_ports],
             'hold': [p.hold for p in in_ports], 'rows': u.params.get('rows', 1),
             'carry': any(p.carry for p in in_ports),
+            # NB (D226): a held seed's parts, its register loaded every SEED_JOBS jobs
+            **({'seed_parts': u.ports[SEED].seed_parts}
+               if SEED in u.ports and u.ports[SEED].seed_parts else {}),
             # a copied unit's levels and beat maps, [] on a link (copy-major there)
             **({'copies': list(u.copies),
                 'beats': [[] if f'{u.name}.{p}' in to else beat(u.ports[p]) for p in ins],

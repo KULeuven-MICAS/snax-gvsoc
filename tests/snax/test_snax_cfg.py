@@ -1367,6 +1367,79 @@ class Atax(unittest.TestCase):
                    "'mac.a']: mac.a's unit is fed by a link; a fork feeds the heads of chains")
 
 
+class HeldSeed(unittest.TestCase):
+    """forge/conv2d_int_v1_1: the Mac's seed held, 16 int32 lanes (8 words) in 4 parts
+    of its reader's 2 channels, SEED_JOBS after JOB_BEATS; each refused case in snax-forge's
+    words (gen.hold_seed) or as a slot that disagrees."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name) / "conv2d_int_v1_1"
+        shutil.copytree(FORGE / "conv2d_int_v1_1", self.dir)
+        self.acc = json.loads((self.dir / "accelerator.json").read_text())
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def load(self):
+        (self.dir / "accelerator.json").write_text(json.dumps(self.acc))
+        (slot,) = snax_cfg.load(self.dir / "snax_forge.hjson").cores[0].accelerators
+        return slot.description
+
+    def fails(self, kind, text):
+        with self.assertRaises(kind) as ctx:
+            self.load()
+        self.assertIn(text, ctx.exception.why)
+
+    def mac(self):
+        return self.acc["accelerators"][0]["groups"][0]["units"][0]
+
+    def test_read(self):
+        mac = self.load().accelerators[0].groups[0].units[0]
+        self.assertEqual(mac.ports["seed"].seed_parts, 4)
+        self.assertEqual([(c.name, c.offset, c.width) for c in mac.csrs],
+                         [("JOB_BEATS", 2, 32), ("SEED_JOBS", 3, 32)])
+
+    def test_carried(self):
+        """A held seed also carried: CARRY before SEED_JOBS, refused."""
+        self.mac()["ports"]["seed"]["carry"] = True
+        self.mac()["csrs"].insert(1, {"name": "CARRY", "access": "rw", "offset": 3, "width": 32})
+        self.mac()["csrs"][2]["offset"] = 4
+        group = self.acc["accelerators"][0]["groups"][0]
+        group["csrs"][2]["offset"], group["csrs"][3]["offset"] = 5, 6
+        self.fails(snax_cfg.CfgTargetError, "gen.hold_seed: a held seed is not also carried")
+
+    def test_not_the_seed_nor_sliced(self):
+        """seed_parts on an input that is not the seed; a held seed sliced; parts below 1."""
+        self.mac()["ports"]["b"]["seed_parts"] = 2
+        self.fails(snax_cfg.CfgTargetError, "gen.hold_seed: only a seed is held in parts")
+        self.acc = json.loads((FORGE / "conv2d_int_v1_1" / "accelerator.json").read_text())
+        self.mac()["ports"]["seed"]["d_in"] = 2
+        self.fails(snax_cfg.CfgTargetError, "gen.hold_seed: a held seed is not sliced (d_in)")
+        self.acc = json.loads((FORGE / "conv2d_int_v1_1" / "accelerator.json").read_text())
+        self.mac()["ports"]["seed"]["seed_parts"] = 0
+        self.fails(snax_cfg.CfgTypeError, "0: a held seed's parts, 1 or more")
+
+    def test_seed_jobs_csr(self):
+        """SEED_JOBS there exactly with a held seed, after JOB_BEATS, as wide as JOBS."""
+        self.mac()["csrs"][1]["width"] = 16
+        self.fails(snax_cfg.CfgSlotError, "SEED_JOBS: width 16; it counts jobs, as JOBS (32 bits)")
+        self.acc = json.loads((FORGE / "conv2d_int_v1_1" / "accelerator.json").read_text())
+        csrs = self.mac()["csrs"]
+        csrs[0]["name"], csrs[1]["name"] = "SEED_JOBS", "JOB_BEATS"
+        self.fails(snax_cfg.CfgSlotError, "a unit's own CSRs are ['JOB_BEATS', 'SEED_JOBS']")
+        self.acc = json.loads((FORGE / "conv2d_int_v1_1" / "accelerator.json").read_text())
+        del self.mac()["ports"]["seed"]["seed_parts"]
+        self.fails(snax_cfg.CfgSlotError, "a unit's own CSRs are ['JOB_BEATS']")
+
+    def test_parts_against_the_reader(self):
+        """The reader brings 2 words a part: 4 parts make the 8-word seed, 2 do not."""
+        self.mac()["ports"]["seed"]["seed_parts"] = 2
+        self.fails(snax_cfg.CfgSlotError, "mac.seed: a held seed of 8 64-bit words in 2 parts, but "
+                   "set conv's data_reader_params[2] has num_channel 2: num_channel x parts must "
+                   "be the seed's words")
+
+
 def blur_unit(name="rowblur", lanes=8, d_in=1) -> dict:
     """snax-forge's row blur (blur_rows_v1): SimdLanes axpbypcz of three uint8 taps."""
     port = {"dir": "in", "dtype": "uint8", "lanes": lanes}

@@ -97,6 +97,7 @@ accelerator.json, what the standard composite
                               timing (latency, ii, span: 1 when missing), csrs
                               (its R/W ones: JOB_BEATS, a fold's without T, ROWS,
                               a bank's, of the bits of rows, CARRY, a carried
+                              seed's, SEED_JOBS, a held
                               seed's, of JOBS' width, then per scalar K1, or
                               K1_LO and K1_HI at 64 bits, its pin the slot, its
                               width the type's bits, 32 a word); copies (a
@@ -153,7 +154,9 @@ broadcast (gen.fork; never beside shared movers, gen.share), the
 codes snax-forge's reader gives; each outer port's words per beat (lanes *
 its dtype's bits / 64) are its mover's num_channel (a fold's one-lane output:
 1); a held input (``hold``) is a broadcast input of a bank (outer, or a held link's), read
-once a row, and a carried seed (``carry``) a seed, 0 before CARRY jobs
+once a row, and a carried seed (``carry``) a seed, 0 before CARRY jobs; a held seed
+(``seed_parts`` P) a seed neither held nor carried, of an uncopied unit without a bank,
+its unit's CSRs SEED_JOBS after CARRY, its reader of num_channel the seed's words / P, unsliced
 (gen.args, gen.hold, gen.seed); a group's units are copied alike (gen.group), a
 halo's unit not at all (CfgTargetError, not modelled yet); an outer output with d_out fills one
 word with d_out results, on one channel, through SnaxGroup's packer; an outer input with d_in takes one
@@ -320,9 +323,9 @@ def jobs_names(sinks: list) -> list:
     """A group's JOBS CSRs for its chains' sinks, in their order: JOBS for one chain,
     JOBS_<SINK> for each of several (snax-forge's design/streamers.py's jobs_csr)."""
     return ['JOBS'] if len(sinks) == 1 else [f'JOBS_{s.upper()}' for s in sinks]
-# The unit CSRs modelled: a fold's JOB_BEATS, a bank's ROWS, a carried seed's CARRY, then its
-# scalars' (scalar_csrs)
-UNIT_RW = ('JOB_BEATS', 'ROWS', 'CARRY')
+# The unit CSRs modelled: a fold's JOB_BEATS, a bank's ROWS, a carried seed's CARRY, a held
+# seed's SEED_JOBS, then its scalars' (scalar_csrs)
+UNIT_RW = ('JOB_BEATS', 'ROWS', 'CARRY', 'SEED_JOBS')
 # The op names (snax_types.hpp's snax_op_names), and SimdLanes' axpby
 OPS = ('add', 'sub', 'mul', 'and', 'or', 'xor', 'min', 'max')
 AXPBY = 'axpby'
@@ -512,7 +515,8 @@ class Port:
     direction (in or out) and, on an outer output a packer feeds, d_out, on an outer input a
     slicer feeds, d_in; ``broadcast`` on an outer input whose reader gives one lane to all of
     them; ``hold`` on one read once a bank row and kept; ``carry`` on a seed that is its unit's
-    own output, 0 before CARRY jobs."""
+    own output, 0 before CARRY jobs; ``seed_parts`` on a held seed, the beats its reader brings
+    the seed's beat in, kept in a register for SEED_JOBS jobs (0 unheld)."""
 
     port: str
     dtype: str
@@ -523,6 +527,7 @@ class Port:
     broadcast: bool = False
     hold: bool = False
     carry: bool = False
+    seed_parts: int = 0
     beat: tuple = None  # a copied unit's beat map: (copy strides, outermost first; lane stride)
 
     def positions(self, copies) -> list:
@@ -1040,6 +1045,10 @@ def _port(node: _Node) -> Port:
     if (hold or carry) and direction != 'in':
         raise CfgTypeError(node.file, node.where('hold' if hold else 'carry'),
             'an input is held or carried (absent when false)')
+    seed_parts = node.get('seed_parts', int, 0)
+    if seed_parts < 0 or 'seed_parts' in node.value and seed_parts < 1:
+        raise CfgTypeError(node.file, node.where('seed_parts'),
+            f'{seed_parts}: a held seed\'s parts, 1 or more (absent when not held)')
     beat = None
     if 'beat' in node.value:
         b = node.node('beat')
@@ -1051,7 +1060,8 @@ def _port(node: _Node) -> Port:
                 'lane (0 or more)')
         beat = (tuple(strides), lane)
     return Port(port=node.get('port', str), dtype=dtype, lanes=lanes, dir=direction, d_out=d_out,
-                d_in=d_in, broadcast=broadcast, hold=hold, carry=carry, beat=beat)
+                d_in=d_in, broadcast=broadcast, hold=hold, carry=carry, seed_parts=seed_parts,
+                beat=beat)
 
 
 def _unit(node: _Node) -> Unit:
@@ -1173,12 +1183,14 @@ def _unit(node: _Node) -> Unit:
                     f"gen.beat: unit {name}: port {key}'s beat map {x.beat} leaves gaps in the "
                     'beat; each position takes one element')
     carried = [k for k, x in unit_ports.items() if x.carry]
+    held_seed = [k for k, x in unit_ports.items() if x.seed_parts]
     mine = (['JOB_BEATS'] if fold and t is None else []) + (['ROWS'] if rows > 1 else []) + (
-        ['CARRY'] if carried else [])
+        ['CARRY'] if carried else []) + (['SEED_JOBS'] if held_seed else [])
     if [c.name for c in own] != mine:
         raise CfgSlotError(node.file, node.where('csrs'),
             f'{[c.name for c in csrs]}: a unit\'s own CSRs are {mine} (JOB_BEATS, a fold\'s '
-            'without params.T; ROWS, a bank\'s; CARRY, a carried seed\'s), then its scalars\'')
+            'without params.T; ROWS, a bank\'s; CARRY, a carried seed\'s; SEED_JOBS, a held '
+            'seed\'s), then its scalars\'')
     if rows > 1 and own[mine.index('ROWS')].width != rows.bit_length():
         raise CfgSlotError(node.file, node.where('csrs'),
             f'ROWS: width {own[mine.index("ROWS")].width}; a bank of {rows} rows has ROWS of '
@@ -1191,6 +1203,19 @@ def _unit(node: _Node) -> Unit:
         raise CfgTargetError(node.file, f'{node.where("ports")}.{carried[0]}',
             'gen.seed: a carried port is a fold\'s seed, its unit\'s own output: carry only '
             'the seed')
+    for key in held_seed:  # NB (D226): a held seed is never carried nor a bank's
+        x = unit_ports[key]
+        why = ('only a seed is held in parts' if key != SEED else
+               'a held seed is not also carried' if x.carry else
+               'a held seed is not also held for a bank row' if x.hold else
+               f'a held seed is not a bank\'s (rows {rows})' if rows > 1 else
+               'a held seed is not sliced (d_in)' if x.d_in > 1 else None)
+        if why is not None:
+            raise CfgTargetError(node.file, f'{node.where("ports")}.{key}.seed_parts',
+                f'gen.hold_seed: {why}')
+        if copies:
+            raise CfgTargetError(node.file, f'{node.where("ports")}.{key}.seed_parts',
+                'gen.hold_seed: a copied unit\'s held seed is not modelled yet')
     for key, x in unit_ports.items():
         if x.hold and (rows == 1 or not x.broadcast or key == SEED):
             raise CfgTargetError(node.file, f'{node.where("ports")}.{key}',
@@ -1274,9 +1299,9 @@ def _group(node: _Node) -> Group:
     jobs_width = next(c.width for c in csrs if c.access == 'rw' and c.name != 'START')
     for k, u in enumerate(units):
         for c in u.csrs:
-            if c.name == 'CARRY' and c.width != jobs_width:
+            if c.name in ('CARRY', 'SEED_JOBS') and c.width != jobs_width:
                 raise CfgSlotError(node.file, f'{node.where("units")}[{k}].csrs',
-                    f'CARRY: width {c.width}; it counts jobs, as JOBS ({jobs_width} bits)')
+                    f'{c.name}: width {c.width}; it counts jobs, as JOBS ({jobs_width} bits)')
     return Group(name=node.get('name', str), csrs=csrs, units=units, links=links,
                  fork_links=fork_links, halos=[_halo(h) for h in node.nodes('halos', [])])
 
@@ -1863,6 +1888,12 @@ def _port_words(accelerator: Accelerator, entry: str, output: bool, channels: in
     if bits % 64 != 0:
         return (f'{entry}: lanes {lanes} x {port.width} bits is not a whole number of '
                 '64-bit channel words')
+    if port.seed_parts:  # NB (D226): a held seed's reader brings its beat in P parts
+        if channels * port.seed_parts != bits // 64:
+            return (f'{entry}: a held seed of {bits // 64} 64-bit words in {port.seed_parts} '
+                    f'parts, but {mover} has num_channel {channels}: num_channel x parts must '
+                    'be the seed\'s words')
+        return None
     if bits // 64 != channels:
         return (f'{entry}: lanes {lanes} x {port.width} bits is {bits // 64} 64-bit words '
                 f'per beat, but {mover} has num_channel {channels}: they must match')

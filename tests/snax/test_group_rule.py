@@ -3,7 +3,8 @@
 # Licensed under the Apache License, Version 2.0, see LICENSE for details.
 # SPDX-License-Identifier: Apache-2.0
 """snax/snax_group_rule.py: the dot variants against the control rule's formulas, the groups it refuses,
-and one unit against the unit cases (tests/snax/unit/cases).
+one unit against the unit cases (tests/snax/unit/cases) and a held seed against its hand-written
+group case (tests/snax/group/model_cases).
 
     python3 -m unittest discover -s tests/snax -p 'test_*.py'
 """
@@ -21,6 +22,7 @@ import gen  # noqa: E402
 from snax_group_rule import GroupError, GroupRule  # noqa: E402
 
 UNIT_CASES = HERE / "unit" / "cases"
+MODEL_CASES = HERE / "group" / "model_cases"
 CLASSES = ("busy", "stall_in", "stall_out", "flush")
 
 
@@ -414,6 +416,61 @@ class OneUnit(unittest.TestCase):
                 run = (f"index=0 firings={sum(r[2][0][0] for r in rows)} "
                        + " ".join(f"{k}={cls[k]}" for k in CLASSES))
                 self.assertEqual(head["expect"][0], ["run", *run.split()])
+
+
+class HeldSeed(unittest.TestCase):
+    """A held seed against tests/snax/group/model_cases/held_seed_p2_f3.txt, the
+    expectation written by hand that tb.cpp checks the C++ rule against: a seeded Mac alone, its
+    seed in 2 parts a load, SEED_JOBS 3, JOBS 6."""
+
+    CASE = MODEL_CASES / "held_seed_p2_f3.txt"
+
+    def mac(self, **kw):
+        return GroupRule([dict(unit("mac", L=1, inputs=3), **{"seed": True, **kw})], [])
+
+    def test_the_hand_written_case(self):
+        head, cycles = {}, []
+        lines = iter(self.CASE.read_text().splitlines())
+        for raw in lines:
+            line = raw.split("#")[0].split()
+            if line == ["cycles"]:
+                break
+            if line:
+                head[line[0]] = line[1:]
+        for raw in lines:
+            line = raw.split("#")[0].replace("|", " ").split()
+            if line:
+                cycles.append([int(x) for x in line])
+        u = head["unit"]
+        opt = dict(zip(u[12::2], map(int, u[13::2])))
+        rule = self.mac(seed_parts=opt["parts"])
+        rows, end = rule.run(int(head["jobs"][0]), [int(u[9])], lambda c: cycles[c][:3],
+                             lambda c: cycles[c][3], len(cycles), seed_jobs=[opt["seed_jobs"]])
+        got = [[*r[2][0], *p, r[4]] for r, p in zip(rows, rule.pops)]
+        self.assertEqual(got, [c[4:] for c in cycles])
+        cls = totals(rows)
+        run = (f"index=0 firings={sum(r[2][0][0] for r in rows)} "
+               + " ".join(f"{k}={cls[k]}" for k in CLASSES))
+        self.assertEqual(head["expect"], ["run", *run.split()])
+        self.assertEqual(end, 18)
+
+    def test_a_load_adds_its_parts(self):
+        """Every seed there: E - s is the unheld run's J T + L plus P cycles a load."""
+        for parts, seed_jobs, jobs in ((1, 1, 3), (2, 3, 6), (4, 6, 6), (4, 2, 6)):
+            rule = self.mac(seed_parts=parts)
+            rows, end = rule.run(jobs, [2], lambda c: (1, 1, 1), lambda c: 1, 64,
+                                 seed_jobs=[seed_jobs])
+            with self.subTest(parts=parts, seed_jobs=seed_jobs):
+                self.assertEqual(end, jobs * 2 + 1 + parts * -(-jobs // seed_jobs))
+                self.assertEqual(sum(p[0] for p in rule.pops), parts * -(-jobs // seed_jobs))
+
+    def test_refused(self):
+        for kw, text in (({"seed_parts": 2, "seed": False}, "seed_parts 2; a held seed is a "
+                          "seeded unit's"),
+                         ({"seed_parts": 2, "rows": 2}, "not a bank's"),
+                         ({"seed_parts": -1}, "one part or more")):
+            with self.subTest(kw=kw), self.assertRaisesRegex(GroupError, text):
+                self.mac(**kw)
 
 
 if __name__ == "__main__":

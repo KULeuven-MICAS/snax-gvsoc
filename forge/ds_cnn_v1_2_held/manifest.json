@@ -1,0 +1,112 @@
+{
+ "design": "ds_cnn_v1_2",
+ "design_point": "out/design/ds_cnn_v1_2_held/design_point.json",
+ "symbols": {"C": 16, "H": 3, "N": 12, "W": 2},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_ds_cnn_v1_2_streamer_conv.hjson", "snax_forge_ds_cnn_v1_2_streamer_dw1.hjson", "snax_forge_ds_cnn_v1_2_streamer_pw1.hjson", "snax_forge_ds_cnn_v1_2_streamer_pool.hjson", "snax_forge_ds_cnn_v1_2_streamer_fc.hjson", "accelerator.json", "include/streamer_conv_csr_addr_map.h", "include/conv_csr.h", "include/streamer_dw1_csr_addr_map.h", "include/dw1_csr.h", "include/streamer_pw1_csr_addr_map.h", "include/pw1_csr.h", "include/streamer_pool_csr_addr_map.h", "include/pool_csr.h", "include/streamer_fc_csr_addr_map.h", "include/fc_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0",
+ "csrs": {
+  "streamers": [
+   {"name": "conv", "first": 960, "last": 1008, "trace": "snax_acc0/streamer_conv"},
+   {"name": "dw1", "first": 1014, "last": 1056, "trace": "snax_acc0/streamer_dw1"},
+   {"name": "pw1", "first": 1061, "last": 1098, "trace": "snax_acc0/streamer_pw1"},
+   {"name": "pool", "first": 1104, "last": 1120, "trace": "snax_acc0/streamer_pool"},
+   {"name": "fc", "first": 1126, "last": 1152, "trace": "snax_acc0/streamer_fc"}
+  ],
+  "accelerator": {
+   "CONV_RW_START": 1009,
+   "CONV_RW_JOBS": 1010,
+   "CONV_RW_MAC_SEED_JOBS": 1011,
+   "CONV_RO_STATUS": 1012,
+   "CONV_RO_BUSY_COUNTER": 1013,
+   "DW1_RW_START": 1057,
+   "DW1_RW_JOBS": 1058,
+   "DW1_RO_STATUS": 1059,
+   "DW1_RO_BUSY_COUNTER": 1060,
+   "PW1_RW_START": 1099,
+   "PW1_RW_JOBS": 1100,
+   "PW1_RW_PWSUM1_JOB_BEATS": 1101,
+   "PW1_RO_STATUS": 1102,
+   "PW1_RO_BUSY_COUNTER": 1103,
+   "POOL_RW_START": 1121,
+   "POOL_RW_JOBS": 1122,
+   "POOL_RW_POOL_JOB_BEATS": 1123,
+   "POOL_RO_STATUS": 1124,
+   "POOL_RO_BUSY_COUNTER": 1125,
+   "FC_RW_START": 1153,
+   "FC_RW_JOBS": 1154,
+   "FC_RW_FCSUM_JOB_BEATS": 1155,
+   "FC_RO_STATUS": 1156,
+   "FC_RO_BUSY_COUNTER": 1157
+  }
+ },
+ "tasks": [
+  {
+   "name": "kernel_ds_cnn_ds_cnn_36_conv",
+   "beats": 480,
+   "csrs": {"JOBS": 12, "MAC_SEED_JOBS": 6},
+   "trace": "snax_acc0/group_conv"
+  },
+  {
+   "name": "kernel_ds_cnn_ds_cnn_49_dw1",
+   "beats": 12,
+   "csrs": {"JOBS": 12},
+   "trace": "snax_acc0/group_dw1"
+  },
+  {
+   "name": "kernel_ds_cnn_ds_cnn_58_pw1",
+   "beats": 12,
+   "csrs": {"JOBS": 6, "PWSUM1_JOB_BEATS": 2},
+   "trace": "snax_acc0/group_pw1"
+  },
+  {
+   "name": "kernel_ds_cnn_ds_cnn_70_dw1",
+   "beats": 12,
+   "csrs": {"JOBS": 12},
+   "trace": "snax_acc0/group_dw1"
+  },
+  {
+   "name": "kernel_ds_cnn_ds_cnn_79_pw1",
+   "beats": 12,
+   "csrs": {"JOBS": 6, "PWSUM1_JOB_BEATS": 2},
+   "trace": "snax_acc0/group_pw1"
+  },
+  {
+   "name": "kernel_ds_cnn_ds_cnn_91_dw1",
+   "beats": 12,
+   "csrs": {"JOBS": 12},
+   "trace": "snax_acc0/group_dw1"
+  },
+  {
+   "name": "kernel_ds_cnn_ds_cnn_100_pw1",
+   "beats": 12,
+   "csrs": {"JOBS": 6, "PWSUM1_JOB_BEATS": 2},
+   "trace": "snax_acc0/group_pw1"
+  },
+  {
+   "name": "kernel_ds_cnn_ds_cnn_112_dw1",
+   "beats": 12,
+   "csrs": {"JOBS": 12},
+   "trace": "snax_acc0/group_dw1"
+  },
+  {
+   "name": "kernel_ds_cnn_ds_cnn_121_pw1",
+   "beats": 12,
+   "csrs": {"JOBS": 6, "PWSUM1_JOB_BEATS": 2},
+   "trace": "snax_acc0/group_pw1"
+  },
+  {
+   "name": "sum_9_pool",
+   "beats": 12,
+   "csrs": {"JOBS": 2, "POOL_JOB_BEATS": 6},
+   "trace": "snax_acc0/group_pool"
+  },
+  {
+   "name": "tmp81_mult_fc",
+   "beats": 24,
+   "csrs": {"JOBS": 12, "FCSUM_JOB_BEATS": 2},
+   "trace": "snax_acc0/group_fc"
+  }
+ ]
+}
