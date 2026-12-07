@@ -1,0 +1,35 @@
+# exp (SimdLanes, b held for H = 4) -> a wire -> sum (TreeAccumulate, T 4), JOBS 3, b missing in cycles 2 to 5
+# b is needed only where fired mod H = 0: its absence on the row's other firings costs nothing, on the next row's first a stall_in cycle
+# random int64 data (numpy seed 15); each job's sum of a * its b
+
+unit exp SimdLanes latency 0 ii 1 span 1 t 1 inputs 2 hold_beats 4 hold 1
+unit sum TreeAccumulate latency 1 ii 1 span 1 t 4 inputs 0
+link exp sum depth 0
+jobs 3
+start 0 taken
+expect run index=0 firings=12 busy=12 stall_in=1 stall_out=0 flush=1
+# E - s = 14
+lanes 4
+data a 3555487580757995265 5825797426914489465 -2870188718593875535 -8396253685161594388 1320736276880838164 -6525620078134127622 4035619599874877973 -2852668991976730565 -793031511688904239 8779504403668559959 5192131779754275806 6341806980073586931 1016680937809080465 8146476253104863029 -8885320336901097368 7179175909593828529 -2033597043941734157 -4948521206173333874 634461507755756214 8203087762373987576 -3117530908621973967 7537730350640026898 -602625383419458620 8619937805833509321 4874127540133066917 5226955910156369643 -2554367083618949492 1619402588213733669 -4638449301960419563 5536580863417972158 -4454397778760902586 3184086954692401099 -7833494086475369707 -4669428150358973988 -2617215980035200477 -6049508884530688076 -4421770264639330010 -5500759139284987369 -8489861292793052100 -2898555373776936543 -585689992488194367 -1524633838278591276 7369915286561486569 -7583929339855315157 2286768972584127884 -2790314033351516220 -8744351424194236108 5035933502738723365
+data b -1438583271545251922 8784383330960480982 5063952972082522752
+sums 4662975007685177686 8471420700614389272 3577611504064242176
+
+# a b ready | exp fire give | sum fire give | busy
+cycles
+1 1 1 | 0 0 | 0 0 | 0    # 0: idle
+1 1 1 | 1 1 | 1 0 | 1    # 1: exp pushes; exp fires 0 (gives); sum fires 0
+1 0 1 | 1 1 | 1 0 | 1    # 2: exp pushes; exp fires 1 (gives); sum fires 1
+1 0 1 | 1 1 | 1 0 | 1    # 3: exp pushes; exp fires 2 (gives); sum fires 2
+1 0 1 | 1 1 | 1 0 | 1    # 4: exp pushes; exp fires 3 (gives); sum fires 3 (gives)
+1 0 1 | 0 0 | 0 1 | 1    # 5: sum pushes
+1 1 1 | 1 1 | 1 0 | 1    # 6: exp pushes; exp fires 4 (gives); sum fires 4
+1 1 1 | 1 1 | 1 0 | 1    # 7: exp pushes; exp fires 5 (gives); sum fires 5
+1 1 1 | 1 1 | 1 0 | 1    # 8: exp pushes; exp fires 6 (gives); sum fires 6
+1 1 1 | 1 1 | 1 0 | 1    # 9: exp pushes; exp fires 7 (gives); sum fires 7 (gives)
+1 1 1 | 1 1 | 1 1 | 1    # 10: exp pushes; exp fires 8 (gives); sum pushes; sum fires 8
+1 1 1 | 1 1 | 1 0 | 1    # 11: exp pushes; exp fires 9 (gives); sum fires 9
+1 1 1 | 1 1 | 1 0 | 1    # 12: exp pushes; exp fires 10 (gives); sum fires 10
+1 1 1 | 1 1 | 1 0 | 1    # 13: exp pushes; exp fires 11 (gives); sum fires 11 (gives)
+1 1 1 | 0 0 | 0 1 | 1    # 14: sum pushes
+1 1 1 | 0 0 | 0 0 | 0    # 15: idle
+1 1 1 | 0 0 | 0 0 | 0    # 16: idle

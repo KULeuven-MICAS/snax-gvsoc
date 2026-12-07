@@ -1,0 +1,36 @@
+# the inner array at M = 4, N = 4, K = 8: mul (SimdLanes, a int16 or int8, b int8, to int32) -> a wire -> sum (TreeAccumulate, T 2, out int32 or int8) at 2 x 4 copies (m, n) of 4 lanes (k), JOBS 2 blocks: a at int8, out at int8
+# a's task type 1 (int8, a beat of 1 word(s)), out's 1 (int8, 1 word(s)); the unit works at int16 and int32; the control is dot3_n8_j2's
+
+unit mul SimdLanes latency 0 ii 1 span 1 t 1 inputs 2
+unit sum TreeAccumulate latency 1 ii 1 span 1 t 2 inputs 0
+link mul sum depth 0
+jobs 2
+copies 2 4
+lanes mul 4 in int16 int8 out int32 at int32 op mul
+lanes sum 4 in int32 out int32 at int32 op add
+beat mul in 0 4 0 lane 1
+beat mul in 1 0 1 lane 4
+beat sum out 4 1 lane 0
+feed mul 0 51 3 95 84 -101 117 61 122 -99 11 44 -9 4 94 107 79 0 -114 86 102 82 41 -126 -104 -117 48 118 -82 21 76 -112 -99
+feed mul 1 122 -120 -16 -78 91 51 107 108 41 66 107 68 124 27 -24 85 -89 78 60 126 22 69 125 59 118 67 119 -112 -14 -128 88 -36 122 -120 -16 -78 91 51 107 108 41 66 107 68 124 27 -24 85 -89 78 60 126 22 69 125 59 118 67 119 -112 -14 -128 88 -36
+result sum 105 2 -36 78 109 1 -83 -114 85 30 100 89 106 9 0 22
+dtypes mul in 0 int16 int8
+tbeat mul in 0 1 4 0 lane 1
+task mul in 0 1
+dtypes sum out int32 int8
+tbeat sum out 1 1 2 lane 0
+task sum out 1
+start 0 taken
+expect run index=0 firings=4 busy=4 stall_in=0 stall_out=0 flush=1
+# E - s = 5
+
+# a b ready | mul fire give | sum fire give | busy
+cycles
+1 1 1 | 0 0 | 0 0 | 0    # 0: idle
+1 1 1 | 1 1 | 1 0 | 1    # 1: mul pushes; mul fires 0 (gives); sum fires 0
+1 1 1 | 1 1 | 1 0 | 1    # 2: mul pushes; mul fires 1 (gives); sum fires 1 (gives)
+1 1 1 | 1 1 | 1 1 | 1    # 3: mul pushes; mul fires 2 (gives); sum pushes; sum fires 2
+1 1 1 | 1 1 | 1 0 | 1    # 4: mul pushes; mul fires 3 (gives); sum fires 3 (gives)
+1 1 1 | 0 0 | 0 1 | 1    # 5: sum pushes
+1 1 1 | 0 0 | 0 0 | 0    # 6: idle
+1 1 1 | 0 0 | 0 0 | 0    # 7: idle

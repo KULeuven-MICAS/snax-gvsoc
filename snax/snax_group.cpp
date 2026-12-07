@@ -51,7 +51,12 @@
 //                                   it holds on the others; outer, or a held
 //                                   link's (its one-lane beat popped into the
 //                                   hold register); never the seed or forked;
-//                                   absent, false
+//                                   or, with hold_beats, an outer broadcast
+//                                   input of a unit without a bank, taken
+//                                   every HOLD_BEATS-th firing; absent, false
+//                hold_beats         optional: a unit without a bank whose held
+//                                   inputs are kept for HOLD_BEATS firings,
+//                                   from the start; absent, false
 //                copies             optional: a copied unit's levels' counts,
 //                                   outermost first: one datapath per
 //                                   copy, all on the rule's enables
@@ -66,6 +71,21 @@
 //                                   or packed one channel a slice of
 //                                   64 / (width x d) elements, one slicer or
 //                                   packer a channel; no halo
+//                typed              optional: its ports of several types
+//                                   (accelerator.json's dtypes), in port
+//                                   order, each an object: input, its index
+//                                   in inputs (an outer input, not the seed,
+//                                   broadcast, held, sliced, forked or a
+//                                   halo's), -1 its outer output (not
+//                                   packed); widths, each type's bits, widest
+//                                   first, the first the port's; signed, all
+//                                   alike, the port's; with copies beats, a
+//                                   beat map per type as beats', the first
+//                                   the port's. Each type's beat is whole
+//                                   words, at most the port's; a retyper
+//                                   (snax_group.hpp's SnaxRetyper) between
+//                                   the port and the unit, its type the
+//                                   start's
 //                rows               optional: a Mac's bank rows R, its
 //                                   ROWS from the start; absent, 1
 //                carry              optional: its seed is carried, the
@@ -73,19 +93,24 @@
 //                                   value given as 0 while the job is below
 //                                   CARRY, from the start; absent, false
 //                op                 SimdLanes' op (add ... max, axpby,
-//                                   axpbypcz, requant or threshold); a
-//                                   fold's add
+//                                   axpbypcz, requant, threshold, iexp,
+//                                   recip, qmul or rqadd); a fold's add or
+//                                   max
 //                k                  SimdLanes' constant at one stream,
 //                                   decimal ("0", "-3"), its second operand
 //                                   at opType for every lane; "" at two
 //                k1, k2, k3         axpby's and axpbypcz's baked k1, k2
 //                                   and k3, decimal; "" when not baked
-//                d, lo, hi          axpbypcz's and requant's divisor d (a
-//                                   power of two), requant's bounds lo and
-//                                   hi, threshold's hi, decimal; "" when
-//                                   the op has none
+//                d, lo, hi          axpbypcz's, requant's, qmul's and
+//                                   rqadd's divisor d (a power of two), the
+//                                   last three's bounds lo and hi,
+//                                   threshold's hi, decimal; "" when the op
+//                                   has none or reads it from its CSR
+//                stages             optional: SimdLanes' pipeline registers,
+//                                   its latency; absent, 0
 //                scalars            the slots read from CSRs (k at one
-//                                   stream, k1, k2, k3), in CSR order, each
+//                                   stream, k1, k2, k3; d, lo and hi of
+//                                   requant, qmul and rqadd), in CSR order, each
 //                                   [slot, words]: 1 word, or 2 at 64 bits
 //                                   (low first), sent at each start
 //                accumulate, reg_out  Mac's variant
@@ -124,14 +149,20 @@
 //                  (size 0) of every port, then the beats moved, so nothing
 //                  moves unless the rule says so; a sliced input's reader is
 //                  probed and moved only when its slicer takes a word; a
-//                  forked input's beat is moved once, when all its units fire
+//                  forked input's beat is moved once, when all its units fire;
+//                  a typed port moves all its words at every type, the words
+//                  past a narrower type's own its streamer's channels off (0
+//                  read, dropped written: ENABLED_CHANNEL)
 //   ctrl           io slave: a start, a JOBS per output (each chain's, in the
 //                  outputs' unit order) then the T of each unit with t 0, in
 //                  unit order, 32-bit words (a group without one: the JOBS and a
 //                  word 1, as SnaxShell sends it), then per unit in unit order
 //                  its ROWS (a bank's: 1 to rows, dividing its T), its CARRY (a
-//                  carried seed's) and its scalars' words, in CSR order, the
-//                  scalars setting their slots; refused (DENIED, after a
+//                  carried seed's), its scalars' words and its HOLD_BEATS (a
+//                  hold_beats unit's: 1 or more), then each typed port's
+//                  type in port order (its <PORT>_TYPE, an index in its
+//                  widths), in CSR order, the scalars setting their slots and
+//                  the types holding through the run; refused (DENIED, after a
 //                  warning) while busy. A JOBS or any T 0 (the empty run, which
 //                  the shell never sends) is answered and ignored; a firing
 //                  count past 32 bits is a fatal error
@@ -220,6 +251,8 @@ private:
         int lanes = 1;
         std::vector<uint64_t> wide;
         long id = -1;
+        int typed = -1;         // of several types: its retyper (retypers), the beat its unit's
+        std::vector<uint64_t> unit_beat;
     };
 
     // An outer output: its port, its unit (a chain's sink), its words per beat and beat; per
@@ -239,6 +272,8 @@ private:
         // one channel without copies
         std::vector<SnaxPacker> packers = std::vector<SnaxPacker>(1);
         std::vector<uint64_t> words_out;    // the words a sending push moves
+        int typed = -1;         // of several types: its retyper (retypers)
+        std::vector<uint64_t> narrow;       // the beat it gives the writer, retyped
     };
 
     std::vector<OuterIn> in_itf;        // sized once, before any port is registered
@@ -251,10 +286,16 @@ private:
     std::vector<uint32_t> fixed_t;      // per unit: its t, 0 from the start
     std::vector<int> bank_rows;         // per unit: its bank's rows R, 1 without
     std::vector<bool> carried;          // per unit: its seed is carried
+    std::vector<bool> hold_beats;       // per unit: it holds without a bank, its HOLD_BEATS
     std::vector<uint32_t> carry_jobs;   // per unit: its CARRY, from the start
     // per unit, its slots read from CSRs, each (slot, words), in CSR order
     std::vector<std::vector<std::pair<std::string, int>>> scalars;
     size_t scalar_words = 0;            // their words, summed: a start's last ones
+    // the typed ports' retypers, per unit its own in port order, and each one's type this run
+    std::vector<SnaxRetyper> retypers;
+    std::vector<std::vector<size_t>> unit_typed;
+    std::vector<uint32_t> task_types;
+    std::vector<std::string> typed_names;
     uint32_t csr_base;
     SnaxGroupRule rule;
     SnaxGroupDatapaths data;
@@ -425,9 +466,19 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             this->trace.fatal("Property %s.carry: true, but the unit has no seed; a carried "
                 "port is a fold's seed: carry false, or give the unit its seed\n", w.c_str());
         }
+        js::Config *hold_beats_prop = u->get("hold_beats");
+        bool hold_beats = hold_beats_prop &&
+            this->props.as_bool(hold_beats_prop, w + ".hold_beats");
+        if (hold_beats && p.rows > 1)
+        {
+            this->trace.fatal("Property %s.hold_beats: true, but the unit has a bank of %d rows; "
+                "a bank holds for its rows\n", w.c_str(), p.rows);
+        }
         this->bank_rows.push_back(p.rows);
         this->carried.push_back(carry);
+        this->hold_beats.push_back(hold_beats);
         bool held = false;
+        std::vector<int> in_at(ins.size(), -1);     // per input, its in_itf index (outer)
         for (size_t i = 0; i < ins.size(); i++)
         {
             std::string at_i = "[" + std::to_string(i) + "]";
@@ -441,10 +492,12 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
                 std::to_string(i) + "]");
             bool hold = holds && this->props.as_bool(kept[i], w + ".hold[" + std::to_string(i) +
                 "]");
-            if (hold && (is_seed || !broadcast || p.rows < 2))
+            if (hold && (is_seed || !broadcast || (p.rows < 2 && !hold_beats) ||
+                (hold_beats && port.empty())))
             {
                 this->trace.fatal("Property %s.hold[%ld]: true, but a held input is a broadcast "
-                    "input of a bank (rows above 1), not the seed\n", w.c_str(), i);
+                    "input of a bank (rows above 1), outer or a held link's, or an outer one of "
+                    "a hold_beats unit, never the seed\n", w.c_str(), i);
             }
             held = held || (hold && !port.empty());
             if (broadcast && ((port.empty() && !hold) || is_seed || p.lanes < 2))
@@ -518,6 +571,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
                 }
                 o.units.push_back(k);
                 this->unit_ins.back().push_back(x);
+                in_at[i] = x;
                 continue;
             }
             OuterIn &o = this->in_itf[at];
@@ -541,6 +595,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             o.lanes = p.lanes;
             o.wide.assign(broadcast && !o.copied ? snax_words(p.lanes, o.type) : 0, 0);
             this->new_master_port(port, &o.itf);
+            in_at[i] = at;
             this->unit_ins.back().push_back(at++);
         }
         p.out_type = this->type_prop(u, "out_width", "out_signed", w);
@@ -558,10 +613,13 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         if (p.op == -1)
         {
             this->trace.fatal("Property %s.op: \"%s\", not an op (add, sub, mul, and, or, xor, "
-                "min, max, axpby, axpbypcz, requant, threshold)\n", w.c_str(), op.c_str());
+                "min, max, axpby, axpbypcz, requant, threshold, iexp, recip, qmul, rqadd)\n",
+                w.c_str(), op.c_str());
         }
         p.accumulate = this->props.bool_prop(u, "accumulate", w);
         p.reg_out = this->props.bool_prop(u, "reg_out", w);
+        js::Config *stages_prop = u->get("stages");
+        p.stages = stages_prop ? this->props.as_int(stages_prop, w + ".stages") : 0;
         // A baked slot: decimal, its bits; "" not baked
         auto baked = [&](const char *key, bool *has, uint64_t *bits) {
             std::string text = this->props.str_prop(u, key, w);
@@ -605,16 +663,19 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             }
             std::string slot = this->props.as_str(pair[0], at_i);
             int words = this->props.as_int(pair[1], at_i);
-            bool *has = slot == "k" ? &p.has_k : slot == "k1" ? &p.has_k1 : slot == "k2" ? &p.has_k2
-                : slot == "k3" ? &p.has_k3 : nullptr;
-            if (!has || *has || (words != 1 && words != 2))
+            const std::map<std::string, std::pair<bool *, bool *>> csr_slots = {
+                {"k", {&p.has_k, &p.k_csr}}, {"k1", {&p.has_k1, &p.k1_csr}},
+                {"k2", {&p.has_k2, &p.k2_csr}}, {"k3", {&p.has_k3, &p.k3_csr}},
+                {"d", {&p.has_d, &p.d_csr}}, {"lo", {&p.has_lo, &p.lo_csr}},
+                {"hi", {&p.has_hi, &p.hi_csr}}};
+            auto at = csr_slots.find(slot);
+            if (at == csr_slots.end() || *at->second.first || (words != 1 && words != 2))
             {
-                this->trace.fatal("Property %s: [\"%s\", %d]: a slot k, k1, k2 or k3 not baked, of "
-                    "1 or 2 words\n", at_i.c_str(), slot.c_str(), words);
+                this->trace.fatal("Property %s: [\"%s\", %d]: a slot k, k1, k2, k3, d, lo or hi "
+                    "not baked, of 1 or 2 words\n", at_i.c_str(), slot.c_str(), words);
             }
-            *has = true;
-            (slot == "k" ? p.k_csr : slot == "k1" ? p.k1_csr : slot == "k2" ? p.k2_csr : p.k3_csr) =
-                true;
+            *at->second.first = true;
+            *at->second.second = true;
             this->scalars.back().push_back({slot, words});
             this->scalar_words += words;
         }
@@ -646,6 +707,11 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         c.seeded = p.seed;
         c.rows = p.rows;
         c.held = held;
+        c.hold_beats = hold_beats;
+        if (hold_beats && !held)
+        {
+            this->trace.fatal("Property %s.hold_beats: true, but no input is held\n", w.c_str());
+        }
         if (c.latency != dp->latency || c.ii != 1 || c.span != dp->span)
         {
             this->trace.fatal("Property %s.latency, ii, span: %d, %d, %d; %s is %d, 1, %d\n",
@@ -699,11 +765,81 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             o.words_out.assign(channels, 0);
             o.words = d > 1 ? channels : o.words;
         }
+        // NB (D231): its ports of several types, each through a retyper of the task's type
+        this->unit_typed.emplace_back();
+        std::string typed_text;
+        js::Config *typed_prop = u->get("typed");
+        std::vector<js::Config *> typed = typed_prop ? this->props.as_list(typed_prop,
+            w + ".typed") : std::vector<js::Config *>();
+        for (size_t j = 0; j < typed.size(); j++)
+        {
+            std::string at_j = w + ".typed[" + std::to_string(j) + "]";
+            int i = this->props.int_prop(typed[j], "input", at_j);
+            bool is_out = i == -1;
+            OuterIn *oi = i >= 0 && i < (int)ins.size() && in_at[i] >= 0 ? &this->in_itf[in_at[i]]
+                : nullptr;
+            OuterOut *oo = is_out && !out.empty() ? &this->out_itf[outputs.size() - 1] : nullptr;
+            if ((!oi && !oo) || (oi && (oi->seed || oi->broadcast || oi->hold || oi->typed >= 0 ||
+                oi->slicers[0].d_in > 1)) || (oo && oo->packers[0].d_out > 1))
+            {
+                this->trace.fatal("Property %s.input: %d; a typed port is an outer input of the "
+                    "unit (not the seed, a broadcast, held or sliced, once) or -1, its outer "
+                    "output (not packed)\n", at_j.c_str(), i);
+            }
+            const SnaxType &type = oi ? p.in_types[i] : p.out_type;
+            std::vector<SnaxType> types;
+            bool is_signed = this->props.bool_prop(typed[j], "signed", at_j);
+            for (js::Config *x : this->props.list_prop(typed[j], "widths", at_j))
+            {
+                types.push_back({this->props.as_width(x, at_j + ".widths"), is_signed});
+            }
+            std::vector<std::vector<int>> maps;
+            if (!copies.empty())
+            {
+                for (js::Config *b : this->props.list_prop(typed[j], "beats", at_j))
+                {
+                    maps.push_back(beat_of(b, at_j + ".beats"));
+                }
+                if (maps.empty() || maps[0] != (oi ? beat_of(beat_list[i], w + ".beats") :
+                    out_beat))
+                {
+                    this->trace.fatal("Property %s.beats: the first map is the port's own\n",
+                        at_j.c_str());
+                }
+            }
+            if (types.empty() || types[0].width != type.width || is_signed != type.is_signed)
+            {
+                this->trace.fatal("Property %s.widths, signed: the first type is the port's, %d "
+                    "bits, signed %d\n", at_j.c_str(), type.width, (int)type.is_signed);
+            }
+            SnaxRetyper r;
+            int lanes = oi ? p.lanes : snax_seed_lanes(datapath, p.lanes);
+            std::string why = r.configure(types, maps, copies, lanes, oi ? oi->words : oo->words);
+            if (!why.empty())
+            {
+                this->trace.fatal("Property %s: %s\n", at_j.c_str(), why.c_str());
+            }
+            if (oi)
+            {
+                oi->typed = this->retypers.size();
+                oi->unit_beat.assign(oi->beat.size(), 0);
+            }
+            else
+            {
+                oo->typed = this->retypers.size();
+                oo->narrow.assign(oo->words, 0);
+            }
+            this->unit_typed.back().push_back(this->retypers.size());
+            this->typed_names.push_back(oi ? oi->name : oo->name);
+            this->retypers.push_back(r);
+            typed_text += ", " + this->typed_names.back() + " of " +
+                std::to_string(types.size()) + " types";
+        }
         this->data.units.push_back(std::move(dp));
         names.push_back(name);
         params.push_back(p);
         described += (described.empty() ? "" : ", ") + name + " (" + datapath + ", L " +
-            std::to_string(c.latency) + ", span " + std::to_string(c.span) + ")";
+            std::to_string(c.latency) + ", span " + std::to_string(c.span) + typed_text + ")";
     }
     if (outputs.empty())
     {
@@ -1008,6 +1144,18 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             }
         }
     }
+    // a typed input is its own reader's alone
+    for (size_t x = 0; x < this->in_itf.size(); x++)
+    {
+        const OuterIn &o = this->in_itf[x];
+        if (o.typed >= 0 && (o.units.size() > 1 || o.halo >= 0 ||
+            std::find(branch_in.begin(), branch_in.end(), x) != branch_in.end()))
+        {
+            this->trace.fatal("Property units: input %s is typed and forked or a halo's source; "
+                "a typed input is its own reader's alone\n", o.name.c_str());
+        }
+    }
+    this->task_types.assign(this->retypers.size(), 0);
     std::string refused = this->rule.configure(cfgs, edges, outputs, forks, branches, halos);
     if (!refused.empty())
     {
@@ -1026,7 +1174,8 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         for (size_t i : this->unit_ins[k])
         {
             OuterIn &o = this->in_itf[i];
-            this->outer[k].push_back(o.broadcast && !o.copied ? o.wide.data() : o.beat.data());
+            this->outer[k].push_back(o.typed >= 0 ? o.unit_beat.data() : o.broadcast &&
+                !o.copied ? o.wide.data() : o.beat.data());
         }
     }
     this->csr_base = this->props.int_prop(this->get_js_config(), "csr_base", "");
@@ -1131,17 +1280,18 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
         open += t == 0;
     }
     size_t nb_jobs = _this->out_itf.size();
-    size_t unit_words = _this->scalar_words;    // ROWS, CARRY and the scalars, per unit
+    // ROWS, CARRY, scalars, HOLD_BEATS, the types, per unit
+    size_t unit_words = _this->scalar_words + _this->retypers.size();
     for (size_t k = 0; k < _this->fixed_t.size(); k++)
     {
-        unit_words += (_this->bank_rows[k] > 1) + _this->carried[k];
+        unit_words += (_this->bank_rows[k] > 1) + _this->carried[k] + _this->hold_beats[k];
     }
     size_t words = nb_jobs + (open ? open : 1) + unit_words;
     if (!req->get_is_write() || req->get_size() != 4 * words)
     {
         _this->trace.force_warning("Unexpected access on ctrl (size: %ld, is_write: %d): a "
             "start is a write of %ld words, a JOBS per output and each fold's JOB_BEATS (or "
-            "1), then each unit's ROWS, CARRY and scalars'\n", req->get_size(),
+            "1), then each unit's ROWS, CARRY, scalars', HOLD_BEATS and types\n", req->get_size(),
             req->get_is_write(), words);
         return vp::IO_REQ_INVALID;
     }
@@ -1159,7 +1309,8 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
             "(1)\n", cycle, w[nb_jobs]);
     }
     next = nb_jobs + (open ? open : 1);
-    std::vector<uint32_t> rows(_this->fixed_t.size(), 1);
+    std::vector<uint32_t> rows(_this->fixed_t.size(), 1), hold(_this->fixed_t.size(), 1);
+    std::vector<uint32_t> types(_this->retypers.size(), 0);
     for (size_t k = 0; k < _this->scalars.size(); k++)
     {
         // NB (D191): a bank's ROWS, the rows a run uses
@@ -1187,6 +1338,27 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
             _this->trace.msg(vp::Trace::LEVEL_DEBUG, "Start at cycle %ld: unit %ld's %s 0x%lx\n",
                 cycle, k, slot.first.c_str(), bits);
         }
+        // NB (D227): a unit without a bank keeps its held inputs HOLD_BEATS firings
+        if (_this->hold_beats[k])
+        {
+            hold[k] = w[next++];
+            if (hold[k] < 1)
+            {
+                _this->trace.fatal("Start at cycle %ld: unit %ld's HOLD_BEATS %u; it holds for 1 "
+                    "firing or more\n", cycle, k, hold[k]);
+            }
+        }
+        // NB (D231): each typed port's type, its <PORT>_TYPE, an index in its types
+        for (size_t r : _this->unit_typed[k])
+        {
+            types[r] = w[next++];
+            if (types[r] >= _this->retypers[r].types.size())
+            {
+                _this->trace.fatal("Start at cycle %ld: %s's type %u; it has %ld types\n",
+                    cycle, _this->typed_names[r].c_str(), types[r],
+                    (long)_this->retypers[r].types.size());
+            }
+        }
     }
     for (uint64_t n : _this->rule.firings_for(jobs, ts, rows))
     {
@@ -1197,7 +1369,7 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
         }
     }
 
-    switch (_this->rule.start(cycle, jobs, ts, rows))
+    switch (_this->rule.start(cycle, jobs, ts, rows, hold))
     {
         case SnaxGroupRule::REFUSED:
             _this->trace.force_warning("Start (shell CSRs from %d) refused at cycle %ld: busy\n",
@@ -1227,6 +1399,13 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
             }
             _this->trace.msg(vp::Trace::LEVEL_DEBUG, "Start at cycle %ld: JOBS %u, %ld T\n", cycle,
                 jobs[0], ts.size());
+            _this->task_types = types;
+            for (size_t r = 0; r < types.size(); r++)
+            {
+                _this->trace.msg(vp::Trace::LEVEL_DEBUG, "Start at cycle %ld: %s at type %u (%d "
+                    "bits)\n", cycle, _this->typed_names[r].c_str(), types[r],
+                    _this->retypers[r].types[types[r]].width);
+            }
             _this->ev.events.msg(vp::Trace::LEVEL_INFO, "%ld start count=%u rate=%s\n",
                 (long)cycle, _this->rule.count(), rates.c_str());
             _this->first_fire = _this->last_fire = -1;
@@ -1376,6 +1555,11 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
             {
                 snax_broadcast(o.beat.data(), o.lanes, o.type, o.wide.data());
             }
+            if (moved && o.typed >= 0)
+            {
+                _this->retypers[o.typed].widen(o.beat.data(), _this->task_types[o.typed],
+                    o.unit_beat.data());
+            }
             if (open && _this->probe(o.itf, false))
             {
                 _this->move(o.itf, false, o.words_in.data(), o.words_in.size());
@@ -1423,6 +1607,13 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
             const std::vector<uint64_t> &result = _this->data.out(o.unit);
             std::vector<uint64_t> &out = o.beat;
             std::copy(result.begin(), result.end(), out.begin());
+            if (o.typed >= 0)
+            {
+                // the writer's beat at the task's type: the unit's widest one, retyped
+                _this->retypers[o.typed].narrow(result.data(), _this->task_types[o.typed],
+                    o.narrow.data());
+                std::copy(o.narrow.begin(), o.narrow.end(), out.begin());
+            }
             bool last = o.pushes + 1 == o.results;
             if (o.packers[0].d_out == 1)
             {

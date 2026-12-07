@@ -6,8 +6,8 @@ and the composite built from accelerator.json: one group (forge/vecadd_v1/), dot
 accelerators in two streamer sets (test_snax_cfg's DOT1), dot_v1_1's two groups in one
 (test_snax_cfg.dot_cluster), the two sharing its movers (DOT_SHARED), a
 linked group (dot 4, DOT4), a seeded Mac with a broadcast input (mvt's half 2) and a group of
-two chains on a forked input (bicg_v3, BICG3), and the row blur's halo (test_snax_cfg's
-blur_acc).
+two chains on a forked input (bicg_v3, BICG3), the row blur's halo (test_snax_cfg's
+blur_acc) and ports of several types (test_snax_cfg's typed_matmul).
 Run from snax-gvsoc after `make build` (the composite imports GVSoC's Python from
 install/):
 
@@ -40,7 +40,7 @@ from test_snax_cfg import (BICG3, BICG3_STREAMER, BICG4, BICG4_STREAMER, CLUSTER
                            DOT1, DOT4, DOT4_STREAMER, SEEDED_STREAMER, STREAMER, VECADD,
                            VMUL_STREAMER, VSUM_STREAMER, Port, Unit, acc_json, accelerator,
                            blur_acc, dot1_cluster, dot_cluster, dot_shared_cluster, seeded, seeded_mac,
-                           streamer, write_design)
+                           streamer, typed_matmul, write_design)
 
 
 def slot_of(description, *streamers):
@@ -408,6 +408,26 @@ class Built(unittest.TestCase):
                                                    "taps": [0, 1, 2]}])
         cls = snax_accelerator.SnaxAccelerator.for_slot(slot_of(BICG4, BICG4_STREAMER), 131072)
         self.assertNotIn("halos", cls(None, "snax_acc0").components["group_bicg_types"].properties)
+
+    def test_typed_ports(self):
+        """typed_matmul: mul.a of int16 and int8, sum.out of int32 and int8, each in its unit's
+        typed with its beat maps, the shell's A_TYPE and OUT_TYPE after the JOB_BEATS in CSR
+        order; matmul_v4 without types writes no typed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            acc = self.build(typed_matmul(Path(tmp) / "matmul"))
+        shell = acc.components["shell_matmul"].properties
+        self.assertEqual((shell["csrs"], shell["widths"]),
+                         (["START", "JOBS", "A_TYPE", "JOB_BEATS", "OUT_TYPE"], [1, 32, 1, 32, 1]))
+        mul, total = acc.components["group_matmul"].properties["units"]
+        self.assertEqual(mul["typed"], [{"input": 0, "widths": [16, 8], "signed": True,
+                                         "beats": [[8, 0, 1], [8, 0, 1]]}])
+        self.assertEqual(mul["in_widths"], [16, 8])
+        self.assertEqual(total["typed"], [{"input": -1, "widths": [32, 8], "signed": True,
+                                           "beats": [[8, 1, 0], [8, 1, 0]]}])
+        plain = self.build(Path(__file__).resolve().parents[2] / "forge" / "matmul_v4" /
+                           "snax_forge.hjson")
+        for u in plain.components["group_matmul"].properties["units"]:
+            self.assertNotIn("typed", u)
 
 
 if __name__ == "__main__":

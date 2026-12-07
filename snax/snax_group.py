@@ -31,8 +31,14 @@ class SnaxGroup(gvsoc.systree.Component):
         accumulate, reg_out, rows (a Mac's bank rows; 1 without), copies
         (a copied unit's levels' counts, outermost first: a datapath per copy in
         lockstep), beats (per input its beat map, its copy strides then its lane
-        stride, [] for one a link feeds) and out_beat (its output's), hold
-        (per input, read once a bank row and kept), carry (its seed
+        stride, [] for one a link feeds) and out_beat (its output's), typed
+        (optional: its ports of several types in port order, each input (its
+        index in inputs, -1 the output), widths (widest first), signed and,
+        copied, beats (a beat map per type); a start's word each after its
+        HOLD_BEATS, the task's type), hold
+        (per input, read once a bank row and kept, or every HOLD_BEATS
+        firings), hold_beats (optional: a unit without a bank that holds,
+        its HOLD_BEATS a start's word after its scalars'), carry (its seed
         carried), k (SimdLanes' constant at one stream, decimal;
         "" at two), k1 and k2 (axpby's baked, decimal; "" when not baked),
         scalars (the slots read from CSRs, each [slot, words], in CSR order:
@@ -65,7 +71,8 @@ class SnaxGroup(gvsoc.systree.Component):
         forked input's once).
     ctrl : io slave
         A start: a JOBS per output, then each fold's JOB_BEATS without a fixed t, then
-        per unit its ROWS (a bank's), CARRY (a carried seed's) and scalars.
+        per unit its ROWS (a bank's), CARRY (a carried seed's), scalars, HOLD_BEATS (a
+        holding unit's without a bank) and each typed port's <PORT>_TYPE.
     busy : wire<bool> master
         Busy from the next cycle on, driven on every change.
     mark : wire<uint32_t> slave

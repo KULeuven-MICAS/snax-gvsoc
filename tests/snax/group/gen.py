@@ -55,6 +55,19 @@ def dot_data(seed, jobs, beats, lanes):
     return {"lanes": lanes, "a": a.tolist(), "b": b.tolist(), "sums": sums.tolist()}
 
 
+def held_data(seed, jobs, beats, lanes, h):
+    """Random int64 beats of a (lane l of beat i is element i * lanes + l), b one value every h
+    beats (a held input's, one lane for all), and each job's sum of a * its b over its beats,
+    wrapping at int64 as the datapaths do."""
+    rng = np.random.default_rng(seed)
+    i64 = np.iinfo(np.int64)
+    a = rng.integers(i64.min, i64.max, size=jobs * beats * lanes, dtype=np.int64, endpoint=True)
+    b = rng.integers(i64.min, i64.max, size=jobs * beats // h, dtype=np.int64, endpoint=True)
+    prods = a.reshape(-1, h * lanes) * b[:, None]
+    sums = prods.reshape(jobs, beats * lanes).sum(axis=1, dtype=np.int64)
+    return {"lanes": lanes, "a": a.tolist(), "b": b.tolist(), "sums": sums.tolist()}
+
+
 def packed_words(sent_at, pushes_at, d_out):
     """The words the packer sends: push n's result is -(n + 1), its low 64 / d_out bits at its
     slice, the slices above a short last word zero (snax_group.hpp's SnaxPacker)."""
@@ -130,6 +143,7 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
         lines.append(f"unit {u[0]} {u[1]} latency {u[2]} ii 1 span {u[3]} t {ts[k]} "
                      f"inputs {u[4]}" + (" seed 1" if len(u) > 5 and u[5] else "")
                      + (f" rows {extra['rows']}" if extra.get("rows", 1) > 1 else "")
+                     + (f" hold_beats {extra['hold_beats']}" if "hold_beats" in extra else "")
                      + "".join(f" hold {j}" for j in extra.get("hold", ())))  # fmt: skip
     for e in links:
         lines.append(f"link {e['from']} {e['to']} depth {e['depth']}"
@@ -196,6 +210,42 @@ def write(name, title, units, depths, jobs, ts, valid=lambda c: (1, 1), ready=la
         lines.append(f"{cols} | {busy}    # {c}: {note}")
     (HERE / "cases" / f"{name}.txt").write_text("\n".join(lines) + "\n")
     return total
+
+
+def hold_beats_cases():
+    """A unit without a bank that holds (hold_beats H): the softmax's exp of a row's scores
+    against its max, then the row sum. exp (SimdLanes, a's lanes, b one value a row held for
+    its H = 4 firings, taken where fired mod H = 0) -> a wire -> sum (TreeAccumulate, T = H, a
+    row's beats in order), JOBS 3 rows: at L 0 and at 4 stages, alone and with the writer not
+    ready, and at L 0 with b missing between its takes."""
+    h, jobs = 4, 3
+    for stages, seed in ((0, 11), (4, 13)):
+        exp = ("exp", "SimdLanes", stages, 1, 2, False, {"hold_beats": h, "hold": [1]})
+        units = [exp, ("sum", "TreeAccumulate", 1, 1, 0)]
+        at = f"L {stages}" + (f" (stages {stages})" if stages else "")
+        tag = f"hold_beats_h{h}" + (f"_l{stages}" if stages else "")
+        write(tag, f"exp (SimdLanes at {at}, b held for H = {h} firings) -> a wire -> sum "
+              f"(TreeAccumulate, T {h}), JOBS {jobs}", units, [0], jobs, [1, h],
+              comment=["b is taken on the exp's firings 0, 4 and 8 and kept for the row's other "
+                       "three; a row's beats reach the sum one after another",
+                       f"random int64 data (numpy seed {seed}); each job's sum of a * its b"],
+              data=held_data(seed, jobs, h, W, h))
+        write(f"{tag}_backpressure", f"the same at {at}, the writer not ready in cycles 4 to 6",
+              units, [0], jobs, [1, h], ready=lambda c: 0 if 4 <= c <= 6 else 1,
+              comment=["the sum holds its first row's result, the exp its next beat on the "
+                       "wire; b is still taken once a row",
+                       f"random int64 data (numpy seed {seed + 1}); each job's sum of a * its b"],
+              data=held_data(seed + 1, jobs, h, W, h))
+    exp = ("exp", "SimdLanes", 0, 1, 2, False, {"hold_beats": h, "hold": [1]})
+    late = {2, 3, 4, 5}  # b missing on firings 1 to 3 (no wait) and on firing 4's cycle (a wait)
+    write(f"hold_beats_h{h}_b_late", f"exp (SimdLanes, b held for H = {h}) -> a wire -> sum "
+          f"(TreeAccumulate, T {h}), JOBS {jobs}, b missing in cycles 2 to 5",
+          [exp, ("sum", "TreeAccumulate", 1, 1, 0)], [0], jobs, [1, h],
+          valid=lambda c: (1, 0 if c in late else 1),
+          comment=["b is needed only where fired mod H = 0: its absence on the row's other "
+                   "firings costs nothing, on the next row's first a stall_in cycle",
+                   "random int64 data (numpy seed 15); each job's sum of a * its b"],
+          data=held_data(15, jobs, h, W, h))
 
 
 def seed_cases():
@@ -689,6 +739,99 @@ def copy_cases():
     assert cycle_lines("copy_dot2_x2_d1") == cycle_lines("dot2_n8_j2")
 
 
+def types_cases():
+    """Ports of several types over the tasks (dtypes), each through its retyper: the unit built
+    at the widest type, the streamer's beat at the task's. The inner array at 2 x 4 copies (m,
+    n) of 4 lanes (k): mul's a of int16 and int8 (one map), sum's out of int32 and int8 (the
+    int8 beat column-major, {[1, 2], 0}), in its two tasks, e @ v (a int16, out int32) and x @ w
+    (a int8, out int8, the low bits); a SimdLanes add's a of uint16 and uint8 at its uint8 task
+    (zero-extended)."""
+    rng = np.random.default_rng(229)
+    flat = lambda beats: [x for b in beats for x in b]  # noqa: E731
+    m_u, n_u, k_u, M, N, K = 2, 4, 4, 4, 4, 8
+    cp = [m_u, n_u]
+    a_map, b_map, o_maps = ([k_u, 0], 1), ([0, 1], n_u), {"int32": ([n_u, 1], 0),
+                                                          "int8": ([1, m_u], 0)}
+    for a_t, o_t in (("int16", "int32"), ("int8", "int8")):
+        info = np.iinfo(a_t)
+        A = rng.integers(info.min, info.max, size=(M, K), endpoint=True)
+        B = rng.integers(-128, 128, size=(K, N))
+        C = (A.astype(np.int64) @ B).astype(o_t)
+        fa, fb, res = [], [], []
+        for blk in range(M // m_u * N // n_u):
+            i0, j0 = blk // (N // n_u) * m_u, blk % (N // n_u) * n_u
+            per = [(i0 + m, j0 + n) for m in range(m_u) for n in range(n_u)]
+            for kt in range(K // k_u):
+                ks = range(kt * k_u, (kt + 1) * k_u)
+                fa.append(beat_of([[A[i, k] for k in ks] for i, _ in per], cp, *a_map, k_u))
+                fb.append(beat_of([[B[k, j] for k in ks] for _, j in per], cp, *b_map, k_u))
+            res.append(beat_of([[C[i, j]] for i, j in per], cp, *o_maps[o_t], 1))
+        a_task, o_task = int(a_t == "int8"), int(o_t == "int8")
+        name = f"copy_types_a{a_t[3:]}_out{o_t[3:]}"
+        write(name, f"the inner array at M = {M}, N = {N}, K = {K}: mul (SimdLanes, a int16 or "
+              f"int8, b int8, to int32) -> a wire -> sum (TreeAccumulate, T 2, out int32 or "
+              f"int8) at 2 x 4 copies (m, n) of 4 lanes (k), JOBS 2 blocks: a at {a_t}, out at "
+              f"{o_t}", VARIANTS[3][0], [0], 2, [1, 2],
+              comment=[f"a's task type {a_task} ({a_t}, a beat of {(2, 1)[a_task]} word(s)), "
+                       f"out's {o_task} ({o_t}, {(4, 1)[o_task]} word(s)); the unit works at "
+                       "int16 and int32; the control is dot3_n8_j2's"],
+              header=copy_lines(cp, [("mul", k_u, ["int16", "int8"], "int32", "int32", "mul"),
+                                     ("sum", k_u, ["int32"], "int32", "int32", "add")],
+                                {("mul", "in", 0): a_map, ("mul", "in", 1): b_map,
+                                 ("sum", "out", 0): o_maps["int32"]},
+                                {("mul", 0): flat(fa), ("mul", 1): flat(fb)}, {"sum": flat(res)})
+              + ["dtypes mul in 0 int16 int8", "tbeat mul in 0 1 4 0 lane 1",
+                 f"task mul in 0 {a_task}", "dtypes sum out int32 int8",
+                 "tbeat sum out 1 1 2 lane 0", f"task sum out {o_task}"])
+        assert cycle_lines(name) == cycle_lines("dot3_n8_j2")
+
+    # a SimdLanes add, 4 lanes at 2 copies ({[4], 1}), a of uint16 and uint8 at its uint8 task
+    cp, w, jobs = [2], 4, 3
+    xa = rng.integers(0, 256, size=(jobs, 2, w))
+    xb = rng.integers(0, 2 ** 16, size=(jobs, 2, w))
+    fa = [beat_of(xa[f], cp, [w], 1, w) for f in range(jobs)]
+    fb = [beat_of(xb[f], cp, [w], 1, w) for f in range(jobs)]
+    res = [beat_of((xa[f] + xb[f]) % 2 ** 16, cp, [w], 1, w) for f in range(jobs)]
+    write("copy_types_add_u8", "a SimdLanes add (uint16, 4 lanes) alone at 2 copies, JOBS 3: a "
+          "of uint16 and uint8 at uint8", [("add", "SimdLanes", 0, 1, 2)], [], jobs, [1],
+          valid=lambda c: (1, 1),
+          comment=["a's uint8 beat (1 word) zero-extended into the unit's uint16 beat (2 words)"],
+          header=copy_lines(cp, [("add", w, ["uint16", "uint16"], "uint16", "uint16", "add")],
+                            {("add", "in", 0): ([w], 1), ("add", "in", 1): ([w], 1),
+                             ("add", "out", 0): ([w], 1)},
+                            {("add", 0): flat(fa), ("add", 1): flat(fb)}, {"add": flat(res)})
+          + ["dtypes add in 0 uint16 uint8", "tbeat add in 0 1 4 lane 1", "task add in 0 1"])
+
+    # a SimdLanes mul, 4 lanes at 2 copies ({[4], 1}), a of int32 and int8, b int32, out int32,
+    # in each task: at int8 a's lanes are below zero half the time, so each product (all 32 bits
+    # kept) shows whether a was sign-extended
+    rng = np.random.default_rng(2291)
+    i32 = np.iinfo(np.int32)
+    wrap = lambda x: (x + 2 ** 31) % 2 ** 32 - 2 ** 31  # noqa: E731
+    for a_t in ("int32", "int8"):
+        info = np.iinfo(a_t)
+        xa = rng.integers(info.min, info.max, size=(jobs, 2, w), endpoint=True)
+        xb = rng.integers(i32.min, i32.max, size=(jobs, 2, w), endpoint=True)
+        assert (xa < 0).any() and (xa >= 0).any()
+        fa = [beat_of(xa[f], cp, [w], 1, w) for f in range(jobs)]
+        fb = [beat_of(xb[f], cp, [w], 1, w) for f in range(jobs)]
+        res = [beat_of(wrap(xa[f].astype(object) * xb[f].astype(object)), cp, [w], 1, w)
+               for f in range(jobs)]
+        a_task = int(a_t == "int8")
+        write(f"copy_types_mul_a{a_t[3:]}", f"a SimdLanes mul (int32, 4 lanes) alone at 2 copies, "
+              f"JOBS 3: a of int32 and int8 at {a_t}, b int32, out int32", [("mul", "SimdLanes",
+              0, 1, 2)], [], jobs, [1], valid=lambda c: (1, 1),
+              comment=[f"a's task type {a_task} ({a_t}, a beat of {(4, 1)[a_task]} word(s))"
+                       + (", each lane sign-extended into the unit's int32: a below zero gives "
+                          "a product below zero for b above it" if a_task else "")],
+              header=copy_lines(cp, [("mul", w, ["int32", "int32"], "int32", "int32", "mul")],
+                                {("mul", "in", 0): ([w], 1), ("mul", "in", 1): ([w], 1),
+                                 ("mul", "out", 0): ([w], 1)},
+                                {("mul", 0): flat(fa), ("mul", 1): flat(fb)}, {"mul": flat(res)})
+              + ["dtypes mul in 0 int32 int8", "tbeat mul in 0 1 4 lane 1",
+                 f"task mul in 0 {a_task}"])
+
+
 def main():
     table = {}
     for v, (units, depth, fold) in VARIANTS.items():
@@ -722,14 +865,26 @@ def main():
               data=dot_data(seed, j, t, 1))
     write("dot4_jobs0", "dot 4, JOBS 0: the empty run, ignored; busy never rises", u4, [0], 0,
           [2, 1], comment=["the shell ends it in its own cycle (tests/snax/shell)"])
+    # a pipelined SimdLanes (stages 4, a recip's divider): its four registers move with its
+    # valid bits and hold while its head has no room, the writer not ready in cycles 7 to 9
+    piped = [("mul", "SimdLanes", 4, 1, 2), ("sum", "TreeAccumulate", 1, 1, 0)]
+    for depth, seed in ((0, 7), (1, 8)):
+        link = "a buffer of depth 1" if depth else "a wire"
+        write(f"pipe_l4_d{depth}_backpressure", f"dot 3's shape with mul at L 4 (SimdLanes, "
+              f"stages 4) -> {link} -> sum (T 2), JOBS 3, the writer not ready in cycles 7 to 9",
+              piped, [depth], 3, [1, 2], ready=lambda c: 0 if 7 <= c <= 9 else 1,
+              comment=[f"random int64 data (numpy seed {seed}); each job's sum of a * b"],
+              data=dot_data(seed, 3, 2, W))
     seed_cases()
     pack_cases()
     slice_cases()
     fork_cases()
     join_cases()
     bank_cases()
+    hold_beats_cases()
     halo_cases()
     copy_cases()
+    types_cases()
     print("T, J | " + " | ".join(f"dot {v}" for v in VARIANTS))
     for t in (2, 4):
         for j in (1, 2):
