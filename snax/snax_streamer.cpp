@@ -13,7 +13,7 @@
 // CSRs, offsets from the streamer's first CSR (the CSR mux removes it):
 //   per mover: pointer low and high, one spatial stride per spatial bound,
 //   the temporal bounds, the temporal strides, and with configurable_channel
-//   ENABLED_CHANNEL (ceil(num_channel / 32) CSRs, bit l lane l); then the
+//   ENABLED_CHANNEL (ceil(num_channel / 32) CSRs, the first the highest lanes'); then the
 //   start CSR, all read-write; then busy and the performance counter,
 //   read-only.
 //
@@ -641,7 +641,7 @@ void SnaxStreamer::start(int64_t cycle)
         {
             for (int lane = 0; lane < mover.num_channel; lane++)
             {
-                mover.enabled[lane] = snax_channel_on(&regs[csr], lane);
+                mover.enabled[lane] = snax_channel_on(&regs[csr], mover.num_channel, lane);
             }
         }
 
