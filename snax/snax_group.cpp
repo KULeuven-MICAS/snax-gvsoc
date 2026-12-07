@@ -765,7 +765,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             o.words_out.assign(channels, 0);
             o.words = d > 1 ? channels : o.words;
         }
-        // NB (D229): its ports of several types, each through a retyper of the task's type
+        // NB (D231): its ports of several types, each through a retyper of the task's type
         this->unit_typed.emplace_back();
         std::string typed_text;
         js::Config *typed_prop = u->get("typed");
@@ -1338,7 +1338,7 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
             _this->trace.msg(vp::Trace::LEVEL_DEBUG, "Start at cycle %ld: unit %ld's %s 0x%lx\n",
                 cycle, k, slot.first.c_str(), bits);
         }
-        // NB (D225): a unit without a bank keeps its held inputs HOLD_BEATS firings
+        // NB (D227): a unit without a bank keeps its held inputs HOLD_BEATS firings
         if (_this->hold_beats[k])
         {
             hold[k] = w[next++];
@@ -1348,7 +1348,7 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
                     "firing or more\n", cycle, k, hold[k]);
             }
         }
-        // NB (D229): each typed port's type, its <PORT>_TYPE, an index in its types
+        // NB (D231): each typed port's type, its <PORT>_TYPE, an index in its types
         for (size_t r : _this->unit_typed[k])
         {
             types[r] = w[next++];

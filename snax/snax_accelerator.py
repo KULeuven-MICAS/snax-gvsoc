@@ -217,7 +217,7 @@ def group_units(accelerator, group) -> tuple:
             'd_in': [1 if f'{u.name}.{p}' in buffered else u.ports[p].d_in for p in ins],
             'broadcast': [p.broadcast for p in in_ports],
             'hold': [p.hold for p in in_ports], 'rows': u.params.get('rows', 1),
-            # NB (D225): a unit without a bank holds for its HOLD_BEATS, from the start
+            # NB (D227): a unit without a bank holds for its HOLD_BEATS, from the start
             **({'hold_beats': True} if any(c.name == 'HOLD_BEATS' for c in u.csrs) else {}),
             'carry': any(p.carry for p in in_ports),
             # a copied unit's levels and beat maps, [] on a link (copy-major there)
@@ -225,7 +225,7 @@ def group_units(accelerator, group) -> tuple:
                 'beats': [[] if f'{u.name}.{p}' in to else beat(u.ports[p]) for p in ins],
                 'out_beat': [] if f'{u.name}.{out}' in frm else beat(out_port)}
                if u.copies else {}),
-            # NB (D229): its ports of several types, each through a retyper (absent without)
+            # NB (D231): its ports of several types, each through a retyper (absent without)
             **({'typed': typed_ports(u, ins)} if typed_ports(u, ins) else {}),
         })
     links = []

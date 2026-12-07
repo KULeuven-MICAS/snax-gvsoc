@@ -972,7 +972,7 @@ private:
             const UnitState &us = this->u[k];
             // a seeded unit's job's first beats (a bank's row's each) wait for its seed too;
             // NB (D190): a held input's beat is needed only on a row's first firing
-            // NB (D197): a held link's too; NB (D225): without a bank, every H-th firing
+            // NB (D197): a held link's too; NB (D227): without a bank, every H-th firing
             uint32_t d = us.firings % this->job_beats[k];
             bool first = d < this->rows[k];
             bool taking = us.firings % this->period(k) == 0;
@@ -1389,7 +1389,7 @@ struct SnaxRetyper
             this->types[t].width / 64;
     }
 
-    // NB (D229): an input's retyper, the streamer's beat of type t to the unit's widest one
+    // NB (D231): an input's retyper, the streamer's beat of type t to the unit's widest one
     void widen(const uint64_t *in, size_t t, uint64_t *out) const
     {
         if (t == 0)
@@ -1407,7 +1407,7 @@ struct SnaxRetyper
         }
     }
 
-    // NB (D229): an output's retyper, the unit's widest beat to the writer's of type t
+    // NB (D231): an output's retyper, the unit's widest beat to the writer's of type t
     void narrow(const uint64_t *in, size_t t, uint64_t *out) const
     {
         if (t == 0)
@@ -1547,7 +1547,7 @@ public:
             en[k].lane = u.lane;
             en[k].row = u.row;
             en[k].en = u.fire;
-            en[k].adv = !u.frozen;  // NB (D227): a pipelined unit's registers move with its slots
+            en[k].adv = !u.frozen;  // NB (D229): a pipelined unit's registers move with its slots
         }
         for (size_t i = 0; i < this->buffers.size(); i++)
         {

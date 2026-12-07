@@ -1143,7 +1143,7 @@ static std::unique_ptr<CopyRun> copy_datapaths(const Case &c, const SnaxGroupRul
                 return nullptr;
             }
         }
-        // NB (D229): a typed port's retyper, type 0's map its beat, the others' its tbeat lines
+        // NB (D231): a typed port's retyper, type 0's map its beat, the others' its tbeat lines
         for (int o = -1; o < u.inputs; o++)
         {
             auto d = c.dtypes.find({(int)k, o});
@@ -1605,7 +1605,7 @@ static int run(const Case &c)
             if (data)
             {
                 std::vector<uint64_t> a(lanes), bb(lanes);
-                // NB (D225): a held b is taken on the rule's take, the kept one used on the
+                // NB (D227): a held b is taken on the rule's take, the kept one used on the
                 // other firings, one lane to all
                 if (b_held && step.units[0].take)
                 {
