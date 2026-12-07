@@ -1,0 +1,130 @@
+{
+ "design": "encoder_int_v2",
+ "design_point": "out/design/encoder_int_v2/design_point.json",
+ "symbols": {"D": 32, "F": 64, "L": 8},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_encoder_int_v2_streamer_array.hjson", "snax_forge_encoder_int_v2_streamer_rowmax.hjson", "snax_forge_encoder_int_v2_streamer_iexp.hjson", "snax_forge_encoder_int_v2_streamer_softmax.hjson", "snax_forge_encoder_int_v2_streamer_qmul.hjson", "snax_forge_encoder_int_v2_streamer_rqadd.hjson", "accelerator.json", "include/streamer_array_csr_addr_map.h", "include/array_csr.h", "include/streamer_rowmax_csr_addr_map.h", "include/rowmax_csr.h", "include/streamer_iexp_csr_addr_map.h", "include/iexp_csr.h", "include/streamer_softmax_csr_addr_map.h", "include/softmax_csr.h", "include/streamer_qmul_csr_addr_map.h", "include/qmul_csr.h", "include/streamer_rqadd_csr_addr_map.h", "include/rqadd_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0",
+ "csrs": {
+  "streamers": [
+   {"name": "array", "first": 960, "last": 998, "trace": "snax_acc0/streamer_array"},
+   {"name": "rowmax", "first": 1009, "last": 1027, "trace": "snax_acc0/streamer_rowmax"},
+   {"name": "iexp", "first": 1033, "last": 1062, "trace": "snax_acc0/streamer_iexp"},
+   {"name": "softmax", "first": 1067, "last": 1085, "trace": "snax_acc0/streamer_softmax"},
+   {"name": "qmul", "first": 1091, "last": 1120, "trace": "snax_acc0/streamer_qmul"},
+   {"name": "rqadd", "first": 1125, "last": 1148, "trace": "snax_acc0/streamer_rqadd"}
+  ],
+  "accelerator": {
+   "ARRAY_RW_START": 999,
+   "ARRAY_RW_JOBS": 1000,
+   "ARRAY_RW_MUL_A_TYPE": 1001,
+   "ARRAY_RW_SUM_JOB_BEATS": 1002,
+   "ARRAY_RW_REQUANT_D": 1003,
+   "ARRAY_RW_REQUANT_LO": 1004,
+   "ARRAY_RW_REQUANT_HI": 1005,
+   "ARRAY_RW_REQUANT_OUT_TYPE": 1006,
+   "ARRAY_RO_STATUS": 1007,
+   "ARRAY_RO_BUSY_COUNTER": 1008,
+   "ROWMAX_RW_START": 1028,
+   "ROWMAX_RW_JOBS": 1029,
+   "ROWMAX_RW_JOB_BEATS": 1030,
+   "ROWMAX_RO_STATUS": 1031,
+   "ROWMAX_RO_BUSY_COUNTER": 1032,
+   "IEXP_RW_START": 1063,
+   "IEXP_RW_JOBS": 1064,
+   "IEXP_RO_STATUS": 1065,
+   "IEXP_RO_BUSY_COUNTER": 1066,
+   "SOFTMAX_RW_START": 1086,
+   "SOFTMAX_RW_JOBS": 1087,
+   "SOFTMAX_RW_ROWSUM_JOB_BEATS": 1088,
+   "SOFTMAX_RO_STATUS": 1089,
+   "SOFTMAX_RO_BUSY_COUNTER": 1090,
+   "QMUL_RW_START": 1121,
+   "QMUL_RW_JOBS": 1122,
+   "QMUL_RO_STATUS": 1123,
+   "QMUL_RO_BUSY_COUNTER": 1124,
+   "RQADD_RW_START": 1149,
+   "RQADD_RW_JOBS": 1150,
+   "RQADD_RW_D": 1151,
+   "RQADD_RO_STATUS": 1152,
+   "RQADD_RO_BUSY_COUNTER": 1153
+  }
+ },
+ "tasks": [
+  {
+   "name": "kernel_encoder_int_encoder_int_35_array",
+   "beats": 16,
+   "csrs": {"JOBS": 4, "SUM_JOB_BEATS": 4, "MUL_A_TYPE": 1, "REQUANT_OUT_TYPE": 1},
+   "trace": "snax_acc0/group_array"
+  },
+  {
+   "name": "kernel_encoder_int_encoder_int_43_array",
+   "beats": 16,
+   "csrs": {"JOBS": 4, "SUM_JOB_BEATS": 4, "MUL_A_TYPE": 1, "REQUANT_OUT_TYPE": 1},
+   "trace": "snax_acc0/group_array"
+  },
+  {
+   "name": "kernel_encoder_int_encoder_int_78_array",
+   "beats": 4,
+   "csrs": {"JOBS": 4, "SUM_JOB_BEATS": 1, "MUL_A_TYPE": 1, "REQUANT_OUT_TYPE": 1},
+   "trace": "snax_acc0/group_array"
+  },
+  {
+   "name": "max_rowmax",
+   "beats": 32,
+   "csrs": {"JOBS": 32, "JOB_BEATS": 1},
+   "trace": "snax_acc0/unit_rowmax"
+  },
+  {
+   "name": "kernel_encoder_int_encoder_int_88_iexp",
+   "beats": 32,
+   "csrs": {"JOBS": 32},
+   "trace": "snax_acc0/unit_iexp"
+  },
+  {
+   "name": "sum_3_softmax",
+   "beats": 32,
+   "csrs": {"JOBS": 32, "ROWSUM_JOB_BEATS": 1},
+   "trace": "snax_acc0/group_softmax"
+  },
+  {
+   "name": "kernel_encoder_int_encoder_int_52_array",
+   "beats": 16,
+   "csrs": {"JOBS": 4, "SUM_JOB_BEATS": 4, "MUL_A_TYPE": 1, "REQUANT_OUT_TYPE": 1},
+   "trace": "snax_acc0/group_array"
+  },
+  {
+   "name": "kernel_encoder_int_encoder_int_107_array",
+   "beats": 4,
+   "csrs": {"JOBS": 4, "SUM_JOB_BEATS": 1, "MUL_A_TYPE": 0, "REQUANT_OUT_TYPE": 0},
+   "trace": "snax_acc0/group_array"
+  },
+  {
+   "name": "kernel_encoder_int_encoder_int_115_qmul",
+   "beats": 32,
+   "csrs": {"JOBS": 32},
+   "trace": "snax_acc0/unit_qmul"
+  },
+  {
+   "name": "kernel_encoder_int_encoder_int_122_array",
+   "beats": 16,
+   "csrs": {"JOBS": 4, "SUM_JOB_BEATS": 4, "MUL_A_TYPE": 1, "REQUANT_OUT_TYPE": 0},
+   "trace": "snax_acc0/group_array"
+  },
+  {"name": "floordiv_2_rqadd", "beats": 32, "csrs": {"JOBS": 32}, "trace": "snax_acc0/unit_rqadd"},
+  {
+   "name": "kernel_encoder_int_encoder_int_131_array",
+   "beats": 32,
+   "csrs": {"JOBS": 8, "SUM_JOB_BEATS": 4, "MUL_A_TYPE": 1, "REQUANT_OUT_TYPE": 1},
+   "trace": "snax_acc0/group_array"
+  },
+  {
+   "name": "kernel_encoder_int_encoder_int_140_array",
+   "beats": 32,
+   "csrs": {"JOBS": 4, "SUM_JOB_BEATS": 8, "MUL_A_TYPE": 1, "REQUANT_OUT_TYPE": 0},
+   "trace": "snax_acc0/group_array"
+  },
+  {"name": "floordiv_4_rqadd", "beats": 32, "csrs": {"JOBS": 32}, "trace": "snax_acc0/unit_rqadd"}
+ ]
+}

@@ -41,12 +41,14 @@ class Test:
         self.lines += [f"{k} {int(v) if isinstance(v, bool) else v}" for k, v in kw.items()]
         self.ins, self.op_t, self.out_t, self.lanes = ins, op_t, out_t, lanes
 
-    def step(self, en, values, out, row=None, drain=None):
+    def step(self, en, values, out, row=None, drain=None, advance=None):
         fire, first, read, lane, eon, load, ws, rs = en
         ins = " ; ".join(" ".join(str(int(x)) for x in v) for v in values)
         o = " ".join(str(int(x)) for x in np.atleast_1d(out))
-        # a bank's row and drain: the row a firing adds into, the row the output shows
+        # a bank's row and drain: the row a firing adds into, the row the output shows; then a
+        # pipelined SimdLanes' advance: its registers move (else its en does)
         r = "" if row is None else f" {row} {drain}"
+        r += "" if advance is None else f" {int(advance)}"
         self.lines.append(f"step {int(fire)} {int(first)} {int(read)} {lane} {int(eon)} {int(load)} "
                           f"{ws} {rs}{r} : {ins} => {o}")
 
@@ -264,8 +266,19 @@ def options():
     return out
 
 
-def tree(name, t_in, t_out, lanes, beats, firings=10):
-    t = Test(name, "TreeAccumulate", [t_in], t_out, t_out, lanes, op="add")
+def fold(op, acc, x, t_out):
+    """A fold's step at t_out: acc + x, wrapping, or max(acc, x)."""
+    return np.maximum(acc, x) if op == "max" else wrap(acc + x, t_out)
+
+
+def lanes_fold(op, a, t_out):
+    """A beat's lanes, each cast to t_out, through the tree at t_out: their sum or max."""
+    x = a.astype(NP[t_out])
+    return x.max() if op == "max" else x.sum(dtype=NP[t_out])
+
+
+def tree(name, t_in, t_out, lanes, beats, firings=10, op="add"):
+    t = Test(name, "TreeAccumulate", [t_in], t_out, t_out, lanes, op=op)
     acc, d = NP[t_out](0), 0
     for k in range(firings):
         fire = RNG.random() < 0.8
@@ -273,8 +286,8 @@ def tree(name, t_in, t_out, lanes, beats, firings=10):
         first = d == 0
         t.step(en(fire=fire, first=first), [a], acc)
         if fire:
-            x = a.astype(NP[t_out]).sum(dtype=NP[t_out])
-            acc = x if first else wrap(acc + x, t_out)
+            x = lanes_fold(op, a, t_out)
+            acc = x if first else fold(op, acc, x, t_out)
             d = (d + 1) % beats
     return t
 
@@ -348,8 +361,9 @@ def mac_bank(name, t_in, out_t, lanes, rows, beats, firings=24, seed=False):
     return t
 
 
-def serial(name, t_in, t_out, lanes, beats, words=4):
-    t = Test(name, "SerialAccumulate", [t_in], t_out, t_out, lanes)
+def serial(name, t_in, t_out, lanes, beats, words=4, op="add"):
+    t = Test(name, "SerialAccumulate", [t_in], t_out, t_out, lanes,
+             **({} if op == "add" else {"op": op}))
     acc, d = NP[t_out](0), 0
     for _ in range(words):
         a = rand(t_in, lanes)
@@ -358,16 +372,16 @@ def serial(name, t_in, t_out, lanes, beats, words=4):
             read = True
             t.step(en(read=read, first=first, lane=lane), [a], acc)
             x = a[lane].astype(NP[t_out])
-            acc = x if (first and lane == 0) else wrap(acc + x, t_out)
+            acc = x if (first and lane == 0) else fold(op, acc, x, t_out)
         d = (d + 1) % beats
     t.step(EN0, [rand(t_in, lanes)], acc)
     return t
 
 
-def tree_seed(name, t_in, t_out, lanes, beats, firings=10):
+def tree_seed(name, t_in, t_out, lanes, beats, firings=10, op="add"):
     """A seeded TreeAccumulate: its second input the seed, one element; a job's first
-    firing starts from it, acc <- seed + tree(a)."""
-    t = Test(name, "TreeAccumulate", [t_in, t_out], t_out, t_out, lanes, op="add", seed=True)
+    firing starts from it, acc <- op(seed, tree(a))."""
+    t = Test(name, "TreeAccumulate", [t_in, t_out], t_out, t_out, lanes, op=op, seed=True)
     acc, d = NP[t_out](0), 0
     for _ in range(firings):
         fire = RNG.random() < 0.8
@@ -375,16 +389,17 @@ def tree_seed(name, t_in, t_out, lanes, beats, firings=10):
         first = d == 0
         t.step(en(fire=fire, first=first), [a, q], acc)
         if fire:
-            x = a.astype(NP[t_out]).sum(dtype=NP[t_out])
-            acc = wrap(q[0] + x, t_out) if first else wrap(acc + x, t_out)
+            x = lanes_fold(op, a, t_out)
+            acc = fold(op, q[0], x, t_out) if first else fold(op, acc, x, t_out)
             d = (d + 1) % beats
     return t
 
 
-def serial_seed(name, t_in, t_out, lanes, beats, words=4):
+def serial_seed(name, t_in, t_out, lanes, beats, words=4, op="add"):
     """A seeded SerialAccumulate: lane by lane as unseeded, and the job's first beat's firing
-    (its last lane, fire) adds the seed."""
-    t = Test(name, "SerialAccumulate", [t_in, t_out], t_out, t_out, lanes, seed=True)
+    (its last lane, fire) folds the seed in."""
+    t = Test(name, "SerialAccumulate", [t_in, t_out], t_out, t_out, lanes, seed=True,
+             **({} if op == "add" else {"op": op}))
     acc, d = NP[t_out](0), 0
     for _ in range(words):
         a, q = rand(t_in, lanes), rand(t_out, 1)
@@ -393,9 +408,9 @@ def serial_seed(name, t_in, t_out, lanes, beats, words=4):
             fire = lane == lanes - 1
             t.step(en(fire=fire, read=1, first=first, lane=lane), [a, q], acc)
             x = a[lane].astype(NP[t_out])
-            acc = x if (first and lane == 0) else wrap(acc + x, t_out)
+            acc = x if (first and lane == 0) else fold(op, acc, x, t_out)
             if first and fire:
-                acc = wrap(acc + q[0], t_out)
+                acc = fold(op, acc, q[0], t_out)
         d = (d + 1) % beats
     t.step(EN0, [rand(t_in, lanes), rand(t_out, 1)], acc)
     return t
@@ -574,6 +589,438 @@ def fixed():
     return out
 
 
+# The encoder's blocks: SimdLanes at iexp, recip, qmul and rqadd (d, lo and hi baked or from their
+# CSRs, requant's too), pipelined over stages, and the folds at max
+
+
+def pipelined(t, rows, stages):
+    """Steps of a SimdLanes of `stages` registers: rows, per step (inputs, its lanes' result, sets
+    before it), each result seen `stages` advances later (adv, the step's en, at random; 0 from
+    reset); at stages 0 the result in its own step."""
+    regs = [None] * stages
+    for ins, r, sets in rows:
+        t.lines += [f"set {k} {v}" for k, v in sets]
+        adv = stages > 0 and RNG.random() < 0.7
+        out = r if stages == 0 else (np.zeros(t.lanes, np.int64) if regs[-1] is None else regs[-1])
+        t.step(en(fire=1, e=adv), ins, out)
+        if adv:
+            regs = [r] + regs[:-1]
+    return t
+
+
+def iexp_lanes(a, b, t_op, k1, k2, k3):
+    """iexp at t_op, NumPy's, as snax-forge's brm/function.py writes it: g = b - a, z = g // k1,
+    p = -g + k1 z + k2, (p p + k3) >> z, 0 at z >= the width, unshifted at z < 0."""
+    T = NP[t_op]
+    gap = b.astype(T) - a.astype(T)
+    z = gap // T(k1)
+    p = -gap + T(k1) * z + T(k2)
+    v = p * p + T(k3)
+    width = np.dtype(T).itemsize * 8
+    return np.where(z >= width, 0, v >> np.clip(z, 0, width - 1)).astype(T)
+
+
+def scores(lanes):
+    """The encoder's iexp inputs: a row max b (int8) and scores a <= b, a fifth anywhere (a > b,
+    outside the op's domain), a quarter of the maxima at int8's ends."""
+    b = rand_edges("int8", lanes)
+    below = np.array([RNG.integers(-128, int(x), endpoint=True) for x in b], np.int8)
+    return np.where(RNG.random(lanes) < 0.2, rand("int8", lanes), below).astype(np.int8), b
+
+
+def iexp(name, t_a, t_op, t_out, lanes, k1, k2, k3, steps=8, stages=0, enc=False):
+    kw = {"op": "iexp", "k1": k1, "k2": k2, "k3": k3} | ({"stages": stages} if stages else {})
+    t = Test(name, "SimdLanes", [t_a, t_a], t_op, t_out, lanes, **kw)
+    rows = []
+    for _ in range(steps):
+        a, b = scores(lanes) if enc else (rand_edges(t_a, lanes), rand_edges(t_a, lanes))
+        rows.append(([a, b], wrap(iexp_lanes(a, b, t_op, k1, k2, k3), t_out), []))
+    return pipelined(t, rows, stages)
+
+
+def recip(name, t_a, t_op, t_out, lanes, k, stages=0, steps=10, near=False):
+    """k // a at t_op, NumPy's floor (0 at a = 0); k baked or "csr", set once (a busy group holds
+    it: recip reads it in every stage); a among the encoder's sums (686 ... 21952) when near."""
+    T = NP[t_op]
+    kw = {"op": "recip"} | ({} if k == "csr" else {"k": k}) | ({"stages": stages} if stages else {})
+    t = Test(name, "SimdLanes", [t_a], t_op, t_out, lanes, **kw)
+    if k == "csr":
+        t.lines.append("kcsr")
+        kv, sets = int(rand_edges(t_op, 1)[0]), None
+        sets = [("k", kv)]
+    else:
+        kv, sets = k, []
+    rows = []
+    for i in range(steps):
+        a = rand_edges(t_a, lanes)
+        if near:
+            a = np.where(RNG.random(lanes) < 0.5, RNG.integers(686, 21952, lanes, endpoint=True),
+                         a).astype(NP[t_a])
+        with np.errstate(divide="ignore", over="ignore"):
+            r = T(kv) // a.astype(T)
+        rows.append(([a], wrap(r, t_out), sets if i == 0 else []))
+    return pipelined(t, rows, stages)
+
+
+def clamp_op(name, op, ins, t_op, t_out, lanes, d, lo, hi, steps=8, stages=0, near=False):
+    """requant (one input), qmul or rqadd (two) at t_op: min(max(q, lo), hi), q = a // d,
+    a * b // d or a // d + b; d, lo and hi each an int (baked) or "csr" (set anew before every
+    other step, d a power of two up to the largest t_op holds); operands of int32 among the
+    encoder's (0 ... 2^24) half the time when near."""
+    T = NP[t_op]
+    slots = {"d": d, "lo": lo, "hi": hi}
+    kw = {"op": op, **slots} | ({"stages": stages} if stages else {})
+    t = Test(name, "SimdLanes", ins, t_op, t_out, lanes, **kw)
+    now = {k: v for k, v in slots.items() if v != "csr"}
+    rows = []
+    for i in range(steps):
+        sets = []
+        for k, v in slots.items():
+            if v == "csr" and i % 2 == 0:
+                now[k] = (1 << int(RNG.integers(0, d_max(t_op).bit_length() - 1, endpoint=True))
+                          if k == "d" else int(rand_edges(t_op, 1)[0]))
+                sets.append((k, now[k]))
+        xs = [rand_edges(x, lanes) for x in ins]
+        if near:
+            xs = [np.where((RNG.random(lanes) < 0.5) & (x == "int32"),
+                           RNG.integers(0, 1 << 24, lanes, endpoint=True), v).astype(NP[x])
+                  for v, x in zip(xs, ins)]
+        v = [x.astype(T) for x in xs]
+        q = (v[0] // T(now["d"]) if op == "requant" else v[0] * v[1] // T(now["d"])
+             if op == "qmul" else v[0] // T(now["d"]) + v[1])
+        rows.append((xs, wrap(np.minimum(np.maximum(q, T(now["lo"])), T(now["hi"])), t_out),
+                     sets))
+    return pipelined(t, rows, stages)
+
+
+def simd_stages(name, op, t_a, t_b, t_out, lanes, stages, steps=12):
+    """A two-stream SimdLanes at op over stages registers."""
+    T = np.result_type(NP[t_a], NP[t_b])
+    t = Test(name, "SimdLanes", [t_a, t_b], T.name, t_out, lanes, op=op, stages=stages)
+    rows = []
+    for _ in range(steps):
+        a, b = rand_edges(t_a, lanes), rand_edges(t_b, lanes)
+        x, y = a.astype(T), b.astype(T)
+        r = {"add": x + y, "sub": x - y, "mul": x * y, "min": np.minimum(x, y),
+             "max": np.maximum(x, y)}[op]
+        rows.append(([a, b], wrap(r, t_out), []))
+    return pipelined(t, rows, stages)
+
+
+def tree_max(name, t_in, t_out, lanes, beats, seed=False, firings=12):
+    """TreeAccumulate at max: acc <- first ? max(lanes) : max(acc, max(lanes)), the lanes cast
+    to t_out, compared by its signedness; seeded, the first from max(seed, max(lanes))."""
+    t = Test(name, "TreeAccumulate", [t_in] + ([t_out] if seed else []), t_out, t_out, lanes,
+             op="max", **({"seed": True} if seed else {}))
+    acc, d = NP[t_out](0), 0
+    for _ in range(firings):
+        fire = RNG.random() < 0.8
+        a, q = rand_edges(t_in, lanes), rand_edges(t_out, 1)
+        first = d == 0
+        t.step(en(fire=fire, first=first), [a] + ([q] if seed else []), acc)
+        if fire:
+            x = a.astype(NP[t_out]).max()
+            acc = (max(q[0], x) if seed else x) if first else max(acc, x)
+            d = (d + 1) % beats
+    t.step(EN0, [rand(t_in, lanes)] + ([rand(t_out, 1)] if seed else []), acc)
+    return t
+
+
+def serial_max(name, t_in, t_out, lanes, beats, seed=False, words=4):
+    """SerialAccumulate at max, lane by lane; seeded, the job's first beat's firing (its last
+    lane) takes the seed's max too."""
+    t = Test(name, "SerialAccumulate", [t_in] + ([t_out] if seed else []), t_out, t_out, lanes,
+             op="max", **({"seed": True} if seed else {}))
+    acc, d = NP[t_out](0), 0
+    for _ in range(words):
+        a, q = rand_edges(t_in, lanes), rand_edges(t_out, 1)
+        first = d == 0
+        for lane in range(lanes):
+            fire = lane == lanes - 1
+            t.step(en(fire=fire, read=1, first=first, lane=lane), [a] + ([q] if seed else []), acc)
+            x = a[lane].astype(NP[t_out])
+            acc = x if (first and lane == 0) else max(acc, x)
+            if seed and first and fire:
+                acc = max(acc, q[0])
+        d = (d + 1) % beats
+    t.step(EN0, [rand(t_in, lanes)] + ([rand(t_out, 1)] if seed else []), acc)
+    return t
+
+
+def encoder_worked():
+    """The encoder's worked lanes, each checked against NumPy here: iexp at a = b gives 686, at
+    b - a = 11 (21^2 + 245) >> 1 = 343, at 5 16^2 + 245 = 501; recip 2^23 // 1027 = 8168; qmul (16490, 8168) at d 2^23
+    gives 16."""
+    out = []
+    a, b = np.array([5, -6, -128, 0], np.int8), np.array([5, 5, -128, 5], np.int8)
+    r = iexp_lanes(a, b, "int32", 11, 21, 245).astype(np.int16)
+    assert r.tolist() == [686, 343, 686, 501], r  # b - a = 5: z 0, p 16, 256 + 245
+    t = Test("iexp_worked_w4", "SimdLanes", ["int8", "int8"], "int32", "int16", 4, op="iexp", k1=11,
+             k2=21, k3=245)
+    t.step(en(fire=1), [a, b], r)
+    out.append(t)
+    r = np.int32(1 << 23) // np.array([1027, 686], np.int32)
+    assert r.tolist() == [8168, 12228], r
+    t = Test("recip_worked_w2", "SimdLanes", ["int32"], "int32", "int32", 2, op="recip", k=1 << 23)
+    t.step(en(fire=1), [[1027, 686]], r)
+    out.append(t)
+    r = np.minimum(np.maximum(np.int32(16490) * np.int32(8168) // np.int32(1 << 23),
+                              np.int32(-128)), np.int32(127)).astype(np.int8)
+    assert int(r) == 16, r
+    t = Test("qmul_worked_w1", "SimdLanes", ["int32", "int32"], "int32", "int8", 1, op="qmul",
+             d=1 << 23, lo=-128, hi=127)
+    t.step(en(fire=1), [[16490], [8168]], [16])
+    out.append(t)
+    return out
+
+
+def encoder():
+    """iexp over the encoder's scores (int8 at int32 into int16, k 11, 21, 245) at 1, 4 and 8
+    lanes and at other types and constants; recip at int32 (k 2^23, random, from its CSR) at
+    stages 0, 1, 4 and 8, at int8 and uint16; qmul and rqadd at the encoder's types (qmul d 2^23
+    into int8, rqadd an int8 b at d 256 or 1024) and others, requant too, d, lo and hi baked and
+    from their CSRs; plain ops over 1 to 5 stages; the folds at max, seeded and not, int8 into
+    int8, int32 into int32 and wider."""
+    out = encoder_worked()
+    for w in (1, 4, 8):
+        out.append(iexp(f"iexp_enc_w{w}", "int8", "int32", "int16", w, 11, 21, 245, enc=True))
+    out.append(iexp("iexp_enc_w4_s3", "int8", "int32", "int16", 4, 11, 21, 245, stages=3,
+                    enc=True))
+    for t_a, t_op, t_out, k1, k2, k3 in (("int16", "int32", "int32", 3, -7, 100),
+                                         ("uint8", "uint16", "uint16", 1, 200, 17),
+                                         ("int8", "int64", "int32", 50, 21, 245)):
+        out.append(iexp(f"iexp_{t_a}_at_{t_op}_k{k1}", t_a, t_op, t_out, 4, k1, k2, k3))
+    for stages in (0, 1, 4, 8):
+        for tag, k in (("k2p23", 1 << 23), ("krand", int(rand("int32", 1)[0])), ("kcsr", "csr")):
+            out.append(recip(f"recip_int32_{tag}_s{stages}", "int32", "int32", "int32", 4, k,
+                             stages, near=tag == "k2p23"))
+    for t_a, t_op, t_out, stages in (("int8", "int8", "int8", 2), ("int8", "int8", "int8", 8),
+                                     ("uint16", "uint16", "uint16", 4),
+                                     ("int16", "int32", "int16", 1)):
+        out.append(recip(f"recip_{t_a}_at_{t_op}_s{stages}", t_a, t_op, t_out, 4, "csr", stages))
+    for op, ins, t_op, t_out, d, lo, hi, near in (
+            ("qmul", ["int32", "int32"], "int32", "int8", 1 << 23, -128, 127, True),
+            ("rqadd", ["int32", "int8"], "int32", "int8", 256, -128, 127, True),
+            ("rqadd", ["int32", "int8"], "int32", "int8", 1024, -128, 127, True),
+            ("requant", ["int32"], "int32", "int8", 1024, 0, 127, True),
+            ("qmul", ["int16", "int16"], "int32", "int16", 4, -1000, 1000, False),
+            ("rqadd", ["uint16", "uint8"], "uint16", "uint8", 8, 0, 255, False)):
+        tag = f"{op}_{'x'.join(ins)}_to_{t_out}_d{d}"
+        for w, slots in ((4, (d, lo, hi)), (8, ("csr", "csr", "csr")), (1, (d, "csr", hi))):
+            pins = "".join("r" if v == "csr" else "b" for v in slots)
+            out.append(clamp_op(f"{tag}_w{w}_{pins}", op, ins, t_op, t_out, w, *slots,
+                                near=near))
+    out.append(clamp_op("qmul_int32_w2_rrr_s2", "qmul", ["int32", "int32"], "int32", "int8", 2,
+                        "csr", "csr", "csr", stages=2))
+    for op, t_a, t_b, w, stages in (("add", "int32", "int32", 4, 1), ("mul", "int8", "int16", 8, 3),
+                                    ("max", "uint16", "uint16", 4, 5), ("sub", "int64", "int64", 2, 2)):
+        out.append(simd_stages(f"simd_{op}_{t_a}x{t_b}_w{w}_s{stages}", op, t_a, t_b,
+                               np.result_type(NP[t_a], NP[t_b]).name, w, stages))
+    for t_in, t_out, w in (("int8", "int8", 8), ("int32", "int32", 2), ("int8", "int32", 8),
+                           ("uint16", "uint32", 4), ("int64", "int64", 1)):
+        for seed in (False, True):
+            tag = f"{t_in}_to_{t_out}_w{w}" + ("_seed" if seed else "")
+            out.append(tree_max(f"tree_max_edges_{tag}", t_in, t_out, w, 3, seed=seed))
+            out.append(serial_max(f"serial_max_edges_{tag}", t_in, t_out, w, 2, seed=seed))
+    return out
+
+# =============================================================================
+# A cross-check, written apart from the tests above for the same ops (another round's
+# encoder(), its vectors as it wrote them): iexp, recip, qmul, rqadd, the folds' max, a
+# pipeline whose step gives advance
+# =============================================================================
+
+
+def iexp_ref(a, b, t_op, k1, k2, k3):
+    """iexp at t_op as snax-forge's simd: gap = b - a, z = gap // k1, p = -gap + k1 z + k2,
+    (p p + k3) >> z; 0 where z reaches t_op's width, no shift where z < 0."""
+    T = NP[t_op]
+    gap = b.astype(T) - a.astype(T)
+    z = gap // T(k1)
+    p = -gap + T(k1) * z + T(k2)
+    v = p * p + T(k3)
+    width = np.iinfo(T).bits
+    return np.where(z >= width, T(0), v >> np.clip(z, 0, width - 1).astype(T)).astype(T)
+
+
+def piped(t, stages, comb, values, fire=1):
+    """One step of a SimdLanes of stages registers (the pipeline's model, regs oldest last):
+    the output is the last register (comb at 0 stages); advance, random but on a firing,
+    moves them. Returns nothing; t.regs keeps the registers."""
+    if stages == 0:
+        t.step(en(fire=fire), values, comb)
+        return
+    advance = bool(fire) or RNG.random() < 0.6
+    t.step(en(fire=fire), values, t.regs[-1], advance=advance)
+    if advance:
+        t.regs = [comb] + t.regs[:-1]
+
+
+def iexp_piped(name, t_a, t_b, t_op, t_out, lanes, ks, below=True, steps=8, stages=0):
+    """SimdLanes at iexp, k1, k2, k3 baked; below: b at or above a (b a row's max, iexp's
+    domain), else any b."""
+    t = Test(name, "SimdLanes", [t_a, t_b], t_op, t_out, lanes, op="iexp", k1=ks[0], k2=ks[1],
+             k3=ks[2], **({"stages": stages} if stages else {}))
+    t.regs = [np.zeros(lanes, NP[t_out])] * stages
+    for _ in range(steps):
+        a, b = rand_edges(t_a, lanes), rand_edges(t_b, lanes)
+        if below:
+            b = np.maximum(b.astype(NP[t_op]), a.astype(NP[t_op])).astype(NP[t_b])
+            b[0] = a[0]  # t = 0: the row's max itself
+        piped(t, stages, wrap(iexp_ref(a, b, t_op, *ks), t_out), [a, b])
+    return t
+
+
+def recip_piped(name, t_a, t_op, t_out, lanes, k, stages, steps=10, a_range=None):
+    """SimdLanes at recip: k // a at t_op, NumPy's floor division (0 where a is 0), k an int
+    (baked) or "csr" (a random value set before every third step, the pipeline drained first:
+    stages advances of a = 0, which give 0 whatever k the divider reads, as a busy group holds
+    its CSR writes until its pipeline is empty); stages registers; a over its type, or in
+    a_range (the encoder's row sums)."""
+    T = NP[t_op]
+    t = Test(name, "SimdLanes", [t_a], t_op, t_out, lanes, op="recip",
+             **({} if k == "csr" else {"k": k}), **({"stages": stages} if stages else {}))
+    if k == "csr":
+        t.lines.append("kcsr")
+    t.regs = [np.zeros(lanes, NP[t_out])] * stages
+    kv = k
+    for i in range(steps):
+        if k == "csr" and i % 3 == 0:
+            for _ in range(stages if i else 0):  # empty: no draw, so the tests after stay
+                zero = np.zeros(lanes, NP[t_a])
+                t.step(en(fire=0), [zero], t.regs[-1], advance=1)
+                t.regs = [np.zeros(lanes, NP[t_out])] + t.regs[:-1]
+            kv = int(rand_edges(t_op, 1)[0])
+            t.lines.append(f"set k {kv}")
+        a = (rand_edges(t_a, lanes) if a_range is None
+             else RNG.integers(*a_range, lanes).astype(NP[t_a]))
+        fire = int(RNG.random() < 0.8)
+        piped(t, stages, wrap(T(kv) // a.astype(T), t_out), [a], fire)
+    for _ in range(stages + 1):  # drain the pipeline: no firing, the lanes still compute
+        a = rand_edges(t_a, lanes)
+        piped(t, stages, wrap(T(kv) // a.astype(T), t_out), [a], 0)
+    return t
+
+
+def pair(name, op, t_a, t_b, t_op, t_out, lanes, d, lo, hi, steps=8, small=False):
+    """SimdLanes at qmul (min(max(a * b // d, lo), hi)) or rqadd (min(max(a // d + b, lo),
+    hi)) at t_op, wrapping; d, lo and hi each an int (baked) or "csr" (a random value set
+    before every other step; d a power of two); small: a and b within the encoder's ranges
+    (|a| < 2^16, 0 <= b < 2^14), else over their types."""
+    T = NP[t_op]
+    kw = {s: v for s, v in (("d", d), ("lo", lo), ("hi", hi))}
+    t = Test(name, "SimdLanes", [t_a, t_b], t_op, t_out, lanes, op=op, **kw)
+    now = dict(kw)
+    for i in range(steps):
+        for s, v in kw.items():
+            if v == "csr" and i % 2 == 0:
+                info = np.iinfo(T)
+                now[s] = (1 << int(RNG.integers(0, info.bits - (1 if info.min < 0 else 0)))
+                          if s == "d" else int(rand_edges(t_op, 1)[0]))
+                t.lines.append(f"set {s} {now[s]}")
+        if small:
+            a = RNG.integers(-(2**16), 2**16, lanes).astype(NP[t_a])
+            b = RNG.integers(0, 2**14, lanes).astype(NP[t_b])
+        else:
+            a, b = rand_edges(t_a, lanes), rand_edges(t_b, lanes)
+        x, y = a.astype(T), b.astype(T)
+        q = x * y // T(now["d"]) if op == "qmul" else x // T(now["d"]) + y
+        t.step(en(fire=1), [a, b], wrap(np.minimum(np.maximum(q, T(now["lo"])), T(now["hi"])),
+                                        t_out))
+    return t
+
+
+def requant_csr(name, t_a, t_op, t_out, lanes, steps=8, stages=0):
+    """requant with d, lo and hi from their CSRs (d a power of two), set before every other
+    step; stages registers."""
+    T = NP[t_op]
+    info = np.iinfo(T)
+    t = Test(name, "SimdLanes", [t_a], t_op, t_out, lanes, op="requant", d="csr", lo="csr",
+             hi="csr", **({"stages": stages} if stages else {}))
+    t.regs = [np.zeros(lanes, NP[t_out])] * stages
+    now = {}
+    for i in range(steps):
+        if i % 2 == 0:
+            now = {"d": 1 << int(RNG.integers(0, info.bits - 1)),
+                   "lo": int(RNG.integers(-128, 1)), "hi": int(RNG.integers(0, 128))}
+            t.lines += [f"set {s} {v}" for s, v in now.items()]
+        a = rand_edges(t_a, lanes)
+        r = np.minimum(np.maximum(a.astype(T) // T(now["d"]), T(now["lo"])), T(now["hi"]))
+        piped(t, stages, wrap(r, t_out), [a])
+    return t
+
+
+def cross_worked():
+    """The encoder's worked lanes, each checked against NumPy here: iexp of a = b gives 686, of
+    t = 11 gives 343; 2^23 // 1027 = 8168; qmul (16490, 8168) at d 2^23 gives 16."""
+    out = []
+    t = Test("iexp_worked", "SimdLanes", ["int8", "int8"], "int32", "int16", 2, op="iexp",
+             k1=11, k2=21, k3=245)
+    a, b = np.array([16, 37], np.int8), np.array([16, 48], np.int8)
+    r = iexp_ref(a, b, "int32", 11, 21, 245).astype(np.int16)
+    assert r.tolist() == [686, 343], r
+    t.step(en(fire=1), [a, b], r)
+    out.append(t)
+    t = Test("recip_worked", "SimdLanes", ["int32"], "int32", "int32", 1, op="recip", k=2**23,
+             stages=4)
+    want = [2**23 // c for c in (686, 1027, 21952)]
+    assert want[1] == 8168
+    ins, regs = [686, 1027, 21952, 0, 0, 0, 0], [0] * 4
+    for i, c in enumerate(ins):
+        t.step(en(fire=int(i < 3)), [[c]], [regs[-1]], advance=1)
+        regs = [2**23 // c if c else 0] + regs[:-1]
+    assert regs[-1] == 0 and [want[0], want[1], want[2]] == [12228, 8168, 382]
+    out.append(t)
+    t = Test("qmul_worked", "SimdLanes", ["int32", "int32"], "int32", "int8", 1, op="qmul",
+             d=2**23, lo=-128, hi=127)
+    r = np.minimum(np.maximum(np.int32(16490) * np.int32(8168) // np.int32(2**23), -128), 127)
+    assert int(r) == 16, r
+    t.step(en(fire=1), [[16490], [8168]], [16])
+    out.append(t)
+    return out
+
+
+def cross():
+    """iexp, recip, qmul, rqadd, requant from CSRs, a pipelined SimdLanes, and the folds' max,
+    at the encoder's types and around them."""
+    out = cross_worked()
+    ks = (11, 21, 245)
+    for lanes in (8, 16):
+        out.append(iexp_piped(f"iexp_int8_at_int32_to_int16_w{lanes}", "int8", "int8", "int32",
+                        "int16", lanes, ks))
+    out.append(iexp_piped("iexp_int8_any_b_w8", "int8", "int8", "int32", "int32", 8, ks, below=False))
+    out.append(iexp_piped("iexp_int16_k1_1_w4", "int16", "int16", "int32", "int32", 4, (1, 0, 7)))
+    out.append(iexp_piped("iexp_int8_stages2_w8", "int8", "int8", "int32", "int16", 8, ks, stages=2))
+    for t_a, lanes, k, stages in (("int32", 8, 2**23, 4), ("int32", 4, 2**23, 1),
+                                  ("int32", 2, "csr", 8), ("int16", 4, -300, 4),
+                                  ("int32", 8, 2**23, 0), ("uint16", 4, 60000, 2)):
+        tag = f"k{'csr' if k == 'csr' else str(k).replace('-', 'm')}_s{stages}"
+        out.append(recip_piped(f"recip_{t_a}_w{lanes}_{tag}", t_a, t_a, t_a, lanes, k, stages))
+    out.append(recip_piped("recip_encoder_w8_s4", "int32", "int32", "int32", 8, 2**23, 4,
+                     a_range=(686, 21953)))
+    for op in ("qmul", "rqadd"):
+        out.append(pair(f"{op}_encoder_w8", op, "int32", "int32" if op == "qmul" else "int8",
+                        "int32", "int8", 8, 2**23 if op == "qmul" else 256, -128, 127,
+                        small=op == "qmul"))
+        out.append(pair(f"{op}_int32_full_w4", op, "int32", "int32", "int32", "int32", 4,
+                        1 << 10, int(np.iinfo(np.int32).min), int(np.iinfo(np.int32).max)))
+        out.append(pair(f"{op}_int16_csr_w4", op, "int16", "int16", "int16", "int8", 4, "csr",
+                        "csr", "csr"))
+        out.append(pair(f"{op}_int32_d_csr_w8", op, "int32", "int8", "int32", "int8", 8, "csr",
+                        0, 127))
+    out.append(requant_csr("requant_csr_int32_to_int8_w8", "int32", "int32", "int8", 8))
+    out.append(requant_csr("requant_csr_int32_to_int8_w4_s3", "int32", "int32", "int8", 4,
+                           stages=3))
+    for t_in, t_out, lanes in (("int8", "int8", 8), ("int32", "int32", 4), ("int8", "int32", 8)):
+        name = t_in if t_in == t_out else f"{t_in}_to_{t_out}"
+        out.append(tree(f"tree_max_{name}_w{lanes}", t_in, t_out, lanes, 3, op="max"))
+        out.append(serial(f"serial_max_{name}_w{lanes}", t_in, t_out, lanes, 2, op="max"))
+        out.append(tree_seed(f"tree_seed_max_{name}_w{lanes}", t_in, t_out, lanes, 3, op="max"))
+        out.append(serial_seed(f"serial_seed_max_{name}_w{lanes}", t_in, t_out, lanes, 2,
+                               op="max"))
+    return out
+
+
 def main():
     tests = fixed()
     with np.errstate(over="ignore"):
@@ -691,6 +1138,14 @@ def main():
         tests += options()
     # the halo link; drawn last, so the tests above stay as they were
     tests += halos()
+    # the encoder's blocks; drawn last, so the tests above stay as they were
+    state = RNG.bit_generator.state
+    with np.errstate(over="ignore"):
+        tests += encoder()
+    # the cross-check, drawn from the state after the halos, as it was written
+    RNG.bit_generator.state = state
+    with np.errstate(over="ignore", divide="ignore"):
+        tests += cross()
     head = ("# The datapath classes' vectors (snax/snax_datapath.hpp), written by gen.py from "
             "NumPy; do not edit.\n")
     (HERE / "vectors.txt").write_text(head + "\n".join(t.text() for t in tests))

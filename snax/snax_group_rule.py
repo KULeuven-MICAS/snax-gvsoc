@@ -67,6 +67,11 @@ such an input needs its beat only on the firings where fired mod R = 0, and its 
 its beat is needed and taken on those firings only, so the consumer takes one result of its
 producer every R firings (n_producer = n_consumer / R * T_producer); its depth is 1 or more.
 
+A unit without a bank may hold too, ``hold_beats`` H (``HOLD_BEATS``, the task's): its ``hold``
+inputs are taken where fired mod H = 0 and kept for H firings, as a bank's for its rows. Its
+rows stay 1, so it is no sink and gives one result a firing as before; a link into it is not
+held.
+
 A fork may also give its beat to a unit further down a chain through a buffer, ``fork_links``:
 ``{"fork", "to", "to_input", "depth"}``, the fork's index in ``forks``, the consumer (after
 every member of the fork in the order) and its input, and the buffer's depth D >= 1. The fork's
@@ -241,13 +246,17 @@ class GroupRule:
                 raise GroupError(f"{what}: it is not after the fork's units in the chain")
 
     def _check_banks(self):
-        """A banked unit (rows > 1) is a sink; its held inputs are outer inputs, not its seed,
-        not forked."""
+        """A banked unit (rows > 1) is a sink; a unit holds with a bank or with hold_beats H,
+        not both; its held inputs are outer inputs, not its seed, not forked."""
         forked = {x for f in self.forks for x in f}
         for k, u in enumerate(self.units):
             rows, hold = u.get("rows", 1), list(u.get("hold", ()))
+            beats = u.get("hold_beats", 1)
             if not isinstance(rows, int) or rows < 1:
                 raise GroupError(f"unit {u['name']}: rows {rows!r}; a bank has one row or more")
+            if not isinstance(beats, int) or beats < 1 or (beats > 1 and rows > 1):
+                raise GroupError(f"unit {u['name']}: hold_beats {beats!r}, rows {rows}; a unit "
+                                 "without a bank holds for H >= 1 firings, a bank for its rows")
             if rows > 1 and self.outs[k]:
                 raise GroupError(f"unit {u['name']}: a bank of {rows} rows gives {rows} results a "
                                  "job; it is a chain's sink, not linked on")
@@ -263,9 +272,9 @@ class GroupRule:
                 raise GroupError(f"unit {u['name']}: seed_parts {parts!r}; a held seed is a "
                                  "seeded unit's, not a bank's, in one part or more")
             for j in hold:
-                if rows == 1:
-                    raise GroupError(f"unit {u['name']}: input {j} held, but it has no bank; a "
-                                     "hold counts the bank's rows")
+                if rows == 1 and "hold_beats" not in u:
+                    raise GroupError(f"unit {u['name']}: input {j} held, but it has neither a "
+                                     "bank nor hold_beats; a hold counts the bank's rows or H")
                 if not 0 <= j < u["inputs"] - (1 if u.get("seed") else 0) or (k, j) in forked:
                     raise GroupError(f"unit {u['name']}: input {j} held is not an outer input "
                                      "of its own (not its seed, not forked)")
@@ -416,7 +425,7 @@ class GroupRule:
             for k, (u, places) in enumerate(zip(self.units, self.place)):
                 mine = [(src[k][1] if k in src and i == src[k][0] else seen[i]) for i in places]
                 seeds.append(mine.pop() if u.get("seed") else 1)
-                taking = fired[k] % u.get("rows", 1) == 0  # NB (D190): a held input's beat
+                taking = fired[k] % self.period(k) == 0  # NB (D227): a held input's beat
                 ins.append(all(x for j, x in enumerate(mine)
                                if j not in u.get("hold", ()) or taking))  # fmt: skip
             loading = [False] * n
@@ -522,6 +531,12 @@ class GroupRule:
                          "; ".join(reversed(notes)) or cls))
         return rows, end
 
+    def period(self, k):
+        """Unit k's firings a held beat is kept: its bank's rows, else its hold_beats H, else
+        1."""
+        u = self.units[k]
+        return u.get("rows", 1) if u.get("rows", 1) > 1 else u.get("hold_beats", 1)
+
     def _halo_edge(self, i):
         """Whether link i feeds a halo's first tap."""
         return any(h["input"] == "link" and self.ins[h["dst"]] == [i] for h in self.halos)
@@ -542,7 +557,7 @@ class GroupRule:
         fill_waits = False
         for k in self.order:
             u = self.units[k]
-            taking = fired[k] % u.get("rows", 1) == 0
+            taking = fired[k] % self.period(k) == 0
 
             def beat(i):  # in-edge i offers a beat
                 return (offer[links[i]["src"]] if links[i]["depth"] == 0
@@ -605,7 +620,7 @@ class GroupRule:
             if fire:
                 seed = u.get("seed") and fired[k] % job_beats[k] < u.get("rows", 1)
                 held = bool(u.get("hold")) or any(links[i].get("hold") for i in self.ins[k])
-                takes[k] = held and fired[k] % u.get("rows", 1) == 0
+                takes[k] = held and fired[k] % self.period(k) == 0
                 notes.append(f"{u['name']} fires {fired[k]}" + (" (gives)" if gives[k] else "")
                              + (f", lane {lane[k]}" if u["span"] > 1 else "")
                              + (", takes its seed" if seed else ""))

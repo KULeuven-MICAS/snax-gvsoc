@@ -1,0 +1,257 @@
+[
+ {
+  "mark": 1,
+  "kind": "dma_in",
+  "label": "dma load_x"
+ },
+ {
+  "mark": 2,
+  "kind": "dma_in",
+  "label": "dma load_wq"
+ },
+ {
+  "mark": 3,
+  "kind": "streamer_config",
+  "label": "streamer config array"
+ },
+ {
+  "mark": 4,
+  "kind": "acc_config",
+  "label": "acc config array"
+ },
+ {
+  "mark": 5,
+  "kind": "run",
+  "label": "run array"
+ },
+ {
+  "mark": 6,
+  "kind": "dma_in",
+  "label": "dma load_wk"
+ },
+ {
+  "mark": 7,
+  "kind": "streamer_config",
+  "label": "streamer config array"
+ },
+ {
+  "mark": 8,
+  "kind": "acc_config",
+  "label": "acc config array"
+ },
+ {
+  "mark": 9,
+  "kind": "run",
+  "label": "run array"
+ },
+ {
+  "mark": 10,
+  "kind": "streamer_config",
+  "label": "streamer config array"
+ },
+ {
+  "mark": 11,
+  "kind": "acc_config",
+  "label": "acc config array"
+ },
+ {
+  "mark": 12,
+  "kind": "run",
+  "label": "run array"
+ },
+ {
+  "mark": 13,
+  "kind": "streamer_config",
+  "label": "streamer config rowmax"
+ },
+ {
+  "mark": 14,
+  "kind": "acc_config",
+  "label": "acc config rowmax"
+ },
+ {
+  "mark": 15,
+  "kind": "run",
+  "label": "run rowmax"
+ },
+ {
+  "mark": 16,
+  "kind": "streamer_config",
+  "label": "streamer config iexp"
+ },
+ {
+  "mark": 17,
+  "kind": "acc_config",
+  "label": "acc config iexp"
+ },
+ {
+  "mark": 18,
+  "kind": "run",
+  "label": "run iexp"
+ },
+ {
+  "mark": 19,
+  "kind": "streamer_config",
+  "label": "streamer config softmax"
+ },
+ {
+  "mark": 20,
+  "kind": "acc_config",
+  "label": "acc config softmax"
+ },
+ {
+  "mark": 21,
+  "kind": "run",
+  "label": "run softmax"
+ },
+ {
+  "mark": 22,
+  "kind": "dma_in",
+  "label": "dma load_wv"
+ },
+ {
+  "mark": 23,
+  "kind": "streamer_config",
+  "label": "streamer config array"
+ },
+ {
+  "mark": 24,
+  "kind": "acc_config",
+  "label": "acc config array"
+ },
+ {
+  "mark": 25,
+  "kind": "run",
+  "label": "run array"
+ },
+ {
+  "mark": 26,
+  "kind": "streamer_config",
+  "label": "streamer config array"
+ },
+ {
+  "mark": 27,
+  "kind": "acc_config",
+  "label": "acc config array"
+ },
+ {
+  "mark": 28,
+  "kind": "run",
+  "label": "run array"
+ },
+ {
+  "mark": 29,
+  "kind": "streamer_config",
+  "label": "streamer config qmul"
+ },
+ {
+  "mark": 30,
+  "kind": "acc_config",
+  "label": "acc config qmul"
+ },
+ {
+  "mark": 31,
+  "kind": "run",
+  "label": "run qmul"
+ },
+ {
+  "mark": 32,
+  "kind": "dma_in",
+  "label": "dma load_wo"
+ },
+ {
+  "mark": 33,
+  "kind": "streamer_config",
+  "label": "streamer config array"
+ },
+ {
+  "mark": 34,
+  "kind": "acc_config",
+  "label": "acc config array"
+ },
+ {
+  "mark": 35,
+  "kind": "run",
+  "label": "run array"
+ },
+ {
+  "mark": 36,
+  "kind": "streamer_config",
+  "label": "streamer config rqadd"
+ },
+ {
+  "mark": 37,
+  "kind": "acc_config",
+  "label": "acc config rqadd"
+ },
+ {
+  "mark": 38,
+  "kind": "run",
+  "label": "run rqadd"
+ },
+ {
+  "mark": 39,
+  "kind": "dma_in",
+  "label": "dma load_w1"
+ },
+ {
+  "mark": 40,
+  "kind": "streamer_config",
+  "label": "streamer config array"
+ },
+ {
+  "mark": 41,
+  "kind": "acc_config",
+  "label": "acc config array"
+ },
+ {
+  "mark": 42,
+  "kind": "run",
+  "label": "run array"
+ },
+ {
+  "mark": 43,
+  "kind": "dma_in",
+  "label": "dma load_w2"
+ },
+ {
+  "mark": 44,
+  "kind": "streamer_config",
+  "label": "streamer config array"
+ },
+ {
+  "mark": 45,
+  "kind": "acc_config",
+  "label": "acc config array"
+ },
+ {
+  "mark": 46,
+  "kind": "run",
+  "label": "run array"
+ },
+ {
+  "mark": 47,
+  "kind": "streamer_config",
+  "label": "streamer config rqadd"
+ },
+ {
+  "mark": 48,
+  "kind": "acc_config",
+  "label": "acc config rqadd"
+ },
+ {
+  "mark": 49,
+  "kind": "run",
+  "label": "run rqadd"
+ },
+ {
+  "mark": 50,
+  "kind": "dma_out",
+  "label": "dma store_y"
+ },
+ {
+  "mark": 51,
+  "kind": "check",
+  "label": "check"
+ }
+]

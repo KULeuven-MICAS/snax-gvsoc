@@ -55,10 +55,15 @@ JOB_BEATS, else 1; SimdLanes' baked slots (k, k1, k2, k3, d, lo, hi) and the one
 from its CSRs (scalars, each [slot, words]); d_out, its outer output's results per 64-bit
 word (1 unless packed); d_in, per input its pops per 64-bit word (1 unless sliced);
 broadcast, per input whether its reader's one lane goes to all lanes; hold, per input
-whether it is read once a bank row and kept; rows, a Mac's bank rows (1 without); carry,
-whether its seed is carried; seed_parts, a held seed's parts (absent unheld); a copied unit's copies (its levels' counts), beats (per input
+whether it is read once a bank row (or HOLD_BEATS firings) and kept; rows, a Mac's bank rows
+(1 without); hold_beats, true for a unit without a bank that holds (its HOLD_BEATS); carry,
+whether its seed is carried; seed_parts, a held seed's parts (absent unheld); a copied unit's
+copies (its levels' counts), beats (per input
 its beat map, its copy strides then its lane stride, [] for one a link feeds) and out_beat
-(its output's, [] when linked); its links as edges, each
+(its output's, [] when linked); typed, only when it has ports of several types (dtypes), in
+port order (its <PORT>_TYPE words'): each {input (its index in inputs, -1 the output), widths
+(each type's bits, widest first), signed, and on a copied unit beats (a beat map per type, as
+beats')}; its links as edges, each
 {from, to, to_input, depth}:
 the producer's and the consumer's names and the consumer's input it feeds,
 its index in that unit's inputs, with hold true into a held port; and its fork links,
@@ -149,10 +154,24 @@ def component_names(description) -> tuple:
     return shells, comps
 
 
-def beat(port) -> list:
-    """A copied unit's port's beat map as SnaxGroup takes it: its copy strides, then its lane
-    stride."""
-    return [*port.beat[0], port.beat[1]]
+def beat(port, b=None) -> list:
+    """A copied unit's port's beat map (or b, another of its maps) as SnaxGroup takes it: its
+    copy strides, then its lane stride."""
+    b = port.beat if b is None else b
+    return [*b[0], b[1]]
+
+
+def typed_ports(unit, ins: list) -> list:
+    """SnaxGroup's typed property of unit: its ports of several types in port order, each
+    {input (its index in ins, -1 the output), widths, signed, beats (copied only)}."""
+    out = []
+    for key, p in unit.ports.items():
+        if p.dtypes is None:
+            continue
+        out.append({'input': ins.index(key) if key in ins else -1,
+                    'widths': [DTYPES[t][0] for t in p.dtypes], 'signed': p.signed,
+                    **({'beats': [beat(p, b) for b in p.beats]} if unit.copies else {})})
+    return out
 
 
 def group_units(accelerator, group) -> tuple:
@@ -189,6 +208,8 @@ def group_units(accelerator, group) -> tuple:
             'op': u.params.get('op', 'add'),
             'accumulate': bool(u.params.get('accumulate', True)),
             'reg_out': bool(u.params.get('regOut', False)),
+            # a pipelined SimdLanes' registers, its latency (absent at 0)
+            **({'stages': u.params['stages']} if u.params.get('stages') else {}),
             **{s: str(u.params[s]) if s in u.params else '' for s in SLOTS},
             'scalars': [[s, len(scalar_csrs(s, dtype))] for s, dtype in u.scalars.items()],
             'latency': u.latency, 'ii': u.ii, 'span': u.span, 't': t,
@@ -197,6 +218,8 @@ def group_units(accelerator, group) -> tuple:
             'd_in': [1 if f'{u.name}.{p}' in buffered else u.ports[p].d_in for p in ins],
             'broadcast': [p.broadcast for p in in_ports],
             'hold': [p.hold for p in in_ports], 'rows': u.params.get('rows', 1),
+            # NB (D227): a unit without a bank holds for its HOLD_BEATS, from the start
+            **({'hold_beats': True} if any(c.name == 'HOLD_BEATS' for c in u.csrs) else {}),
             'carry': any(p.carry for p in in_ports),
             # NB (D226): a held seed's parts, its register loaded every SEED_JOBS jobs
             **({'seed_parts': u.ports[SEED].seed_parts}
@@ -206,6 +229,8 @@ def group_units(accelerator, group) -> tuple:
                 'beats': [[] if f'{u.name}.{p}' in to else beat(u.ports[p]) for p in ins],
                 'out_beat': [] if f'{u.name}.{out}' in frm else beat(out_port)}
                if u.copies else {}),
+            # NB (D231): its ports of several types, each through a retyper (absent without)
+            **({'typed': typed_ports(u, ins)} if typed_ports(u, ins) else {}),
         })
     links = []
     for x in group.links:
