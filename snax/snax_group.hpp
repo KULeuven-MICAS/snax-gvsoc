@@ -53,6 +53,16 @@
 // job's first firing (seed.ready = fire and first, UnitStep::seed). A seed
 // missing when wanted is stall_in, as a missing outer beat.
 //
+// A held seed (UnitCfg::seed_parts P > 0) is a register of the seed's
+// beat, filled from the seed's port in P parts, one a beat (UnitStep::pop and
+// part), and kept for SEED_JOBS F jobs (from the start): at a job's first beat
+// whose job (firings / T, from 0 each run) is a multiple of F, the unit first
+// pops the P parts, one a cycle while the seed has a beat, then fires the job
+// from the register in a later cycle; every other job fires from the register
+// with no pop. No prefetch: the pops start only once the unit is at that
+// job's first beat with firings left, so a load adds P cycles. A pop is busy;
+// a part missing when wanted is stall_in. A held seed is never a bank's.
+//
 // A bank, a unit of rows R > 1 (a Mac's, a chain's sink), keeps R
 // rows of sums, one a firing in turn: its row is d mod ROWS, ROWS (at most R,
 // from its CSR at the start) the rows a run uses, T a multiple of it. first =
@@ -220,6 +230,7 @@ public:
         bool seeded = false;    // one more outer input, its seed, taken once per job
         int rows = 1;           // a bank's rows R: ROWS at most R per run
         bool held = false;      // it has held inputs, taken on a row's first firing
+        int seed_parts = 0;     // a held seed's parts P a load (0: not held, module doc)
         bool hold_beats = false;    // without a bank: held for H firings, its HOLD_BEATS
     };
 
@@ -284,6 +295,8 @@ public:
         bool take = false;      // its held inputs taken (a firing on a row's first beat)
         int row = 0;            // a bank's row of the beat fired or read: d mod ROWS
         uint32_t job = 0;       // the job of the beat fired or read in this run: firings / T
+        bool pop = false;       // a held seed's part popped from its port into the register
+        int part = 0;           // that part's index, 0 to P - 1
     };
 
     // What one buffer does: its LinkBuffer's load, wslot, rslot (a wire's stays all 0)
@@ -358,6 +371,13 @@ public:
                     (units[k].hold_beats ? ", hold_beats" : "") + "; a bank has one row or more "
                     "and is a chain's sink, and a hold counts its rows or, without a bank, its "
                     "hold_beats";
+            }
+            if (units[k].seed_parts < 0 || (units[k].seed_parts > 0 &&
+                (!units[k].seeded || units[k].rows > 1)))
+            {
+                return "unit " + std::to_string(k) + ": seed_parts " +
+                    std::to_string(units[k].seed_parts) + "; a held seed is a seeded unit's, "
+                    "not a bank's, in one part or more";
             }
             if (outs[k].size() > 1)
             {
@@ -574,7 +594,7 @@ public:
         this->stepped.links.assign(links.size(), LinkStep());
         this->stepped.fork_links.assign(fork_links.size(), LinkStep());
         for (std::vector<bool> *v : {&this->avail, &this->wants, &this->would_fire, &this->gives,
-            &this->head, &this->offer, &this->outer_ok, &this->blocked})
+            &this->head, &this->offer, &this->outer_ok, &this->blocked, &this->loading})
         {
             v->assign(n, false);
         }
@@ -588,6 +608,7 @@ public:
         this->jobs.assign(this->outputs.size(), 0);
         this->job_beats.assign(this->cfg.size(), 1);
         this->rows.assign(this->cfg.size(), 1);
+        this->seed_jobs.assign(this->cfg.size(), 1);
         this->hold.assign(this->cfg.size(), 1);
         this->firings_per_run.assign(this->cfg.size(), 0);
         for (size_t k = 0; k < this->u.size(); k++)
@@ -659,11 +680,12 @@ public:
 
     // A start of jobs (one per output, in output_units' order), unit k a result every
     // job_beats[k] firings, its bank's ROWS rows[k] (empty: 1 each), its HOLD_BEATS hold[k]
-    // (empty: 1 each), offered in cycle; the caller keeps every n_k within 32 bits, each ROWS
-    // from 1 to its rows, dividing its T, and each HOLD_BEATS 1 or more
+    // (empty: 1 each), its held seed's SEED_JOBS seed_jobs[k] (empty: 1 each), offered in
+    // cycle; the caller keeps every n_k within 32 bits, each ROWS from 1 to its rows, dividing
+    // its T, and each HOLD_BEATS and SEED_JOBS 1 or more
     Start start(int64_t cycle, const std::vector<uint32_t> &jobs,
         const std::vector<uint32_t> &job_beats, const std::vector<uint32_t> &rows = {},
-        const std::vector<uint32_t> &hold = {})
+        const std::vector<uint32_t> &hold = {}, const std::vector<uint32_t> &seed_jobs = {})
     {
         if (!this->idle(cycle))
         {
@@ -687,12 +709,16 @@ public:
         this->job_beats = job_beats;
         this->rows = rows.empty() ? std::vector<uint32_t>(this->cfg.size(), 1) : rows;
         this->hold = hold.empty() ? std::vector<uint32_t>(this->cfg.size(), 1) : hold;
+        this->seed_jobs = seed_jobs.empty() ? std::vector<uint32_t>(this->cfg.size(), 1)
+            : seed_jobs;
         std::vector<uint64_t> n = this->firings_for(jobs, job_beats, this->rows);
         for (size_t k = 0; k < n.size(); k++)
         {
             this->firings_per_run[k] = (uint32_t)n[k];
             this->u[k].firings = 0;
             this->u[k].lane = 0;
+            this->u[k].seed_loads = 0;
+            this->u[k].seed_part = 0;
         }
         std::fill(this->hl.begin(), this->hl.end(), 0);
         for (int c = 0; c < NB_CLASSES; c++)
@@ -813,6 +839,11 @@ public:
                     us.slots[0] = st.gives;
                 }
             }
+            if (st.pop && ++us.seed_part == c.seed_parts)
+            {
+                us.seed_part = 0;
+                us.seed_loads++;
+            }
             if (st.fire)
             {
                 us.has_fired = true;
@@ -905,6 +936,7 @@ public:
     std::vector<uint32_t> job_beats;        // per unit, its T: a result every T-th firing
     std::vector<uint32_t> rows;             // per unit, its ROWS: the bank's rows used
     std::vector<uint32_t> hold;             // per unit, its HOLD_BEATS: H without a bank
+    std::vector<uint32_t> seed_jobs;        // per unit, its held seed's SEED_JOBS: jobs a load
     std::vector<uint32_t> firings_per_run;  // per unit, its n
     int64_t classes[NB_CLASSES];
     int runs;
@@ -917,6 +949,8 @@ private:
         int64_t last_fire = 0;
         uint32_t firings = 0;
         int lane = 0;
+        uint32_t seed_loads = 0;    // a held seed's loads made this run
+        int seed_part = 0;          // the parts of its next load popped so far
     };
 
     struct LinkState
@@ -994,7 +1028,11 @@ private:
                 linked = linked && this->fl[i].occupancy > 0;
             }
             bool outer_src = h >= 0 && this->halos[h].input >= 0;
-            this->outer_ok[k] = inputs[k] && (!c.seeded || !first || seeds[k]) &&
+            // NB (D226): a held seed's job fires from its register once its load is in
+            this->loading[k] = c.seed_parts > 0 && first && us.seed_loads <=
+                us.firings / this->job_beats[k] / std::max<uint32_t>(this->seed_jobs[k], 1);
+            bool seed_ok = c.seed_parts > 0 ? !this->loading[k] : (bool)seeds[k];
+            this->outer_ok[k] = inputs[k] && (!c.seeded || !first || seed_ok) &&
                 (!c.held || !taking || holds[k]) &&
                 (!outer_src || !left || (*this->halo_in)[h]);
             avail[k] = this->outer_ok[k] && linked;
@@ -1055,6 +1093,13 @@ private:
             st.seed = st.fire && st.first && c.seeded;
             st.take = st.fire && us.firings % this->period(k) == 0 &&
                 (c.held || this->holding[k]);
+            // NB (D226): a held seed's load pops a part a cycle, before the job it seeds
+            if (this->loading[k] && us.firings < this->firings_per_run[k] && seeds[k])
+            {
+                st.pop = true;
+                st.part = us.seed_part;
+                *busy = true;
+            }
         }
     }
 
@@ -1130,6 +1175,7 @@ private:
     // step()'s, sized at configure: its result and its passes' per-unit values
     Step stepped;
     std::vector<bool> avail, wants, would_fire, gives, head, offer, outer_ok, blocked;
+    std::vector<bool> loading;      // per unit: a held seed's load due before its next firing
     std::vector<bool> no_seeds;     // the three-argument step's seeds, all there
     std::vector<bool> no_holds;     // the four-argument step's held inputs, all there
     std::vector<bool> no_halos;     // the five-argument step's halo sources, all there

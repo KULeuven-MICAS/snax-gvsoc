@@ -100,6 +100,16 @@ source's beat (none in the flush) and no room; a firing load is the unit's firin
 the source's beat only while i < N. A link source's beat is popped by the load, not the
 firing, so a wire's producer gives when the halo loads. ``loads`` lists, per cycle, whether
 each halo loaded. The unit is of span 1, no bank, and the source not its seed nor forked.
+
+A held seed, ``seed_parts`` P on a seeded unit (not a bank's): a register of the seed's
+beat, filled from the seed's port in P parts, one a beat, and kept for SEED_JOBS F jobs
+(``seed_jobs`` per unit to ``run``, 1 by default). At a job's first beat whose job
+(fired // T, from 0 each run) is a multiple of F, the unit first pops the P parts, one a cycle
+while its seed has a beat (its valid in valid(c)), then fires the job from the register in a
+later cycle; every other job fires from the register and never reads the port. No prefetch: the
+pops start once the unit is at that job's first beat and has firings left, so a load adds P
+cycles. A pop is busy; a part missing when wanted is stall_in. ``pops`` lists, per cycle, whether
+each held seed (in unit order) popped a part.
 """
 
 
@@ -256,6 +266,11 @@ class GroupRule:
                     raise GroupError(f"link {e['from']} -> {u['name']}: held, but {u['name']} "
                                      f"has {rows} row(s) and the link depth {e['depth']}; a held "
                                      "link is a buffer into a bank")
+            parts = u.get("seed_parts", 0)
+            if not isinstance(parts, int) or parts < 0 or (parts and (not u.get("seed")
+                                                                     or rows > 1)):
+                raise GroupError(f"unit {u['name']}: seed_parts {parts!r}; a held seed is a "
+                                 "seeded unit's, not a bank's, in one part or more")
             for j in hold:
                 if rows == 1 and "hold_beats" not in u:
                     raise GroupError(f"unit {u['name']}: input {j} held, but it has neither a "
@@ -335,7 +350,7 @@ class GroupRule:
             n[k] = n[e["dst"]] // per * job_beats[k]  # a held link: one result a bank row
         return n
 
-    def run(self, jobs, job_beats, valid, ready, cycles, d_out=1, d_in=()):
+    def run(self, jobs, job_beats, valid, ready, cycles, d_out=1, d_in=(), seed_jobs=None):
         """Steps a run started in cycle 0 for ``cycles`` cycles: valid(c) the outer inputs'
         valids (a unit with outer inputs has its beat when all are 1), ready(c) the outer
         outputs' (a scalar for one output), ``d_out`` a scalar for all or one per output;
@@ -345,7 +360,7 @@ class GroupRule:
         1). Rows of (valids, ready, per unit (fire, give), per link its occupancy, busy,
         class, notes) and the run's last cycle E (None when it does not end); ``sent`` per
         cycle per output whether a word went to its writer, ``took`` per sliced input, ``loads``
-        per halo."""
+        per halo, ``pops`` per held seed; ``seed_jobs`` each unit's SEED_JOBS (None: 1 each)."""
         n, links, outs = len(self.units), self.links, self.outputs
         jobs_o = self._per_output(jobs, "jobs")
         d_out = (self._per_output(d_out, "d_out") if isinstance(d_out, (list, tuple))
@@ -357,6 +372,10 @@ class GroupRule:
         occ = [0] * len(links)
         focc = [0] * len(self.fork_links)
         hl = [0] * len(self.halos)  # each halo's loads this run
+        seed_jobs = [1] * n if seed_jobs is None else list(seed_jobs)
+        seed_units = [k for k, u in enumerate(self.units) if u.get("seed_parts")]
+        loads, part = [0] * n, [0] * n  # a held seed's loads made, its next load's parts popped
+        self.pops = []
         rows, end = [], None
         empty = 0 in jobs_o or 0 in job_beats
         for k, u in enumerate(self.units):
@@ -388,6 +407,7 @@ class GroupRule:
             busy = c >= 1 and not empty and (end is None or c <= end)
             if not busy:
                 rows.append((v, r, [(0, 0)] * n, list(occ) + list(focc), 0, "-", "idle"))
+                self.pops.append([0] * len(seed_units))
                 self.sent.append([0] * len(outs))
                 self.took.append([0] * len(sliced))
                 self.loads.append([0] * len(self.halos))
@@ -408,9 +428,14 @@ class GroupRule:
                 taking = fired[k] % self.period(k) == 0  # NB (D227): a held input's beat
                 ins.append(all(x for j, x in enumerate(mine)
                                if j not in u.get("hold", ()) or taking))  # fmt: skip
+            loading = [False] * n
             for k, u in enumerate(self.units):  # a job's first beats (a row's each) wait for
                 first = fired[k] % job_beats[k] < u.get("rows", 1)  # their seed
-                ins[k] = ins[k] and (not u.get("seed") or not first or bool(seeds[k]))
+                # NB (D226): a held seed's job fires from its register once its load is in
+                loading[k] = bool(u.get("seed_parts")) and first and (
+                    loads[k] <= fired[k] // job_beats[k] // max(seed_jobs[k], 1))
+                there = not loading[k] if u.get("seed_parts") else bool(seeds[k])
+                ins[k] = ins[k] and (not u.get("seed") or not first or there)
             # NB (D189): a forked input's members fire together; one that would fire waits
             # while another cannot, so the cycle is decided again with it blocked
             blocked = set()
@@ -429,6 +454,17 @@ class GroupRule:
                     break
                 blocked |= held
             out, notes = [None] * n, list(step["notes"])
+            # NB (D226): a held seed's load pops a part a cycle, before the job it seeds
+            seed_pop = [loading[k] and fired[k] < firings_per_run[k] and bool(seeds[k])
+                        for k in range(n)]  # fmt: skip
+            for k in seed_units:
+                if seed_pop[k]:
+                    notes.append(f"{self.units[k]['name']} pops part {part[k]} of load "
+                                 f"{loads[k]}")
+                    part[k] += 1
+                    if part[k] == self.units[k]["seed_parts"]:
+                        part[k], loads[k] = 0, loads[k] + 1
+            self.pops.append([int(seed_pop[k]) for k in seed_units])
             for k in reversed(self.order):
                 u = self.units[k]
                 fire, push, read = step["fire"][k], step["push"][k], step["read"][k]
@@ -483,7 +519,8 @@ class GroupRule:
                 head = self.forks[e["fork"]][0][0]
                 focc[i] += int(step["fire"][head]) - int(step["fire"][e["dst"]])
             cls = ("stall_out" if any(step["frozen"][k] for k in outs) else
-                   "busy" if step["busy"] else "stall_in" if step["waits"] else "flush")
+                   "busy" if step["busy"] or any(seed_pop) else "stall_in" if step["waits"]
+                   else "flush")
             done = (all(fired[k] == firings_per_run[k] and not any(slots[k]) for k in range(n))
                     and not any(occ) and not any(focc)
                     and all(i == nk + held for i, (_, _, nk, held) in zip(hl, halo)))

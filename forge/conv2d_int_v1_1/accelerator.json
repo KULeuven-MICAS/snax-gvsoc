@@ -1,0 +1,56 @@
+{
+ "design_point": "out/design/conv2d_int_v1_1/design_point.json",
+ "tag": "snax_forge_conv2d_int_v1_1",
+ "accelerators": [
+  {
+   "name": "conv",
+   "inputs": ["mac.a", "mac.b", "mac.seed"],
+   "outputs": ["requant.out"],
+   "groups": [
+    {
+     "name": "conv",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 0, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 1, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 4, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 5, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "mac",
+       "brm": "mac",
+       "datapath": "Mac",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "int32", "lanes": 16, "d_in": 2, "broadcast": true},
+        "b": {"port": "b", "dir": "in", "dtype": "int8", "lanes": 16},
+        "seed": {"port": "seed", "dir": "in", "dtype": "int32", "lanes": 16, "seed_parts": 4},
+        "out": {"port": "out", "dir": "out", "dtype": "int32", "lanes": 16}
+       },
+       "opType": "int32",
+       "params": {"accumulate": true, "regOut": false},
+       "timing": {"latency": 1, "ii": 1, "span": 1},
+       "csrs": [
+        {"name": "JOB_BEATS", "access": "rw", "offset": 2, "width": 32},
+        {"name": "SEED_JOBS", "access": "rw", "offset": 3, "width": 32}
+       ]
+      },
+      {
+       "name": "requant",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "ports": {
+        "a": {"port": "a", "dir": "in", "dtype": "int32", "lanes": 16},
+        "out": {"port": "out", "dir": "out", "dtype": "int8", "lanes": 16}
+       },
+       "opType": "int32",
+       "params": {"op": "requant", "d": 1024, "lo": 0, "hi": 127},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      }
+     ],
+     "links": [{"name": "z", "from": "mac.out", "to": "requant.a", "depth": 0}]
+    }
+   ]
+  }
+ ]
+}

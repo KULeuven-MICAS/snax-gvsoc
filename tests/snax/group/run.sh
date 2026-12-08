@@ -6,8 +6,8 @@
 # SnaxGroupRule against the shared group cases (README.md), g++ only:
 #   run.sh [OBJ_DIR]
 # Builds tb.cpp, when stale (../build_tb.sh), with snax/snax_group.hpp into
-# OBJ_DIR (default build/group), then runs it on every case in cases/. Exit 1
-# on a difference.
+# OBJ_DIR (default build/group), then runs it on every case in cases/. Exit 1 on
+# a difference.
 set -e
 
 here=$(cd "$(dirname "$0")" && pwd)

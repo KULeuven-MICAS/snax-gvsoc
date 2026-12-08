@@ -16,7 +16,8 @@
 //   csrs       its read-write CSRs' names in CSR order: START, JOBS (with
 //              several chains a JOBS_<SINK> per chain), then the units'
 //              (JOB_BEATS, each fold's without a fixed T, ROWS, a bank's,
-//              CARRY, a carried seed's, then its scalars', in unit order);
+//              CARRY, a carried seed's, SEED_JOBS, a held seed's, then its
+//              scalars', in unit order);
 //              STATUS and BUSY_COUNTER follow
 //   widths     each read-write CSR's width, in the order of csrs, 1 to 32
 //              (accelerator.json's: START 1, JOBS and JOB_BEATS
@@ -26,7 +27,8 @@
 // An accepted start, but the empty run (a JOBS or a JOB_BEATS 0), goes to the
 // group's ctrl as a write of 32-bit words: every JOBS, then every JOB_BEATS in
 // unit order (the JOBS and 1 without one), then every other unit CSR (any
-// other name after the JOBS: ROWS, CARRY, K1, K1_LO, K1_HI) in CSR order.
+// other name after the JOBS: ROWS, CARRY, SEED_JOBS, K1, K1_LO, K1_HI) in CSR
+// order.
 
 #include <string>
 #include <vector>
@@ -103,7 +105,7 @@ SnaxShell::SnaxShell(vp::ComponentConf &config)
         {
             job_beats.push_back(i);
         }
-        else if ((int)i > nb_jobs)  // ROWS, CARRY, a scalar (K1, K1_LO, K1_HI): after the JOB_BEATS
+        else if ((int)i > nb_jobs)  // ROWS, CARRY, SEED_JOBS, a scalar: after the JOB_BEATS
         {
             scalars.push_back(i);
         }
