@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """snax/snax_group_rule.py: the dot variants against the control rule's formulas, the groups it refuses,
 one unit against the unit cases (tests/snax/unit/cases) and a held seed against its hand-written
-group case (tests/snax/group/model_cases).
+group case (tests/snax/group/cases/held_seed_p2_f3.txt).
 
     python3 -m unittest discover -s tests/snax -p 'test_*.py'
 """
@@ -22,7 +22,7 @@ import gen  # noqa: E402
 from snax_group_rule import GroupError, GroupRule  # noqa: E402
 
 UNIT_CASES = HERE / "unit" / "cases"
-MODEL_CASES = HERE / "group" / "model_cases"
+GROUP_CASES = HERE / "group" / "cases"
 CLASSES = ("busy", "stall_in", "stall_out", "flush")
 
 
@@ -449,11 +449,11 @@ class OneUnit(unittest.TestCase):
 
 
 class HeldSeed(unittest.TestCase):
-    """A held seed against tests/snax/group/model_cases/held_seed_p2_f3.txt, the
+    """A held seed against tests/snax/group/cases/held_seed_p2_f3.txt, the
     expectation written by hand that tb.cpp checks the C++ rule against: a seeded Mac alone, its
     seed in 2 parts a load, SEED_JOBS 3, JOBS 6."""
 
-    CASE = MODEL_CASES / "held_seed_p2_f3.txt"
+    CASE = GROUP_CASES / "held_seed_p2_f3.txt"
 
     def mac(self, **kw):
         return GroupRule([dict(unit("mac", L=1, inputs=3), **{"seed": True, **kw})], [])
