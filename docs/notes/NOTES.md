@@ -11,7 +11,7 @@ GVSoC in `UPSTREAM.md`; snax_cluster (the `sw/` copy and the RTL) in `sw/README.
 - **CSRs.** The cluster base and {core count, index} are read-only CSRs 0xBC1 to 0xBC3, as on the RTL. SNAX CSRs 0x3C0 to 0x5FF go out as 32-bit IO requests on port `snax_csr`, at 4 × the CSR number; an accelerator's stop at 0x5FD, 0x5FE and 0x5FF go to the cluster's CSR port. `csrrw` and `csrrwi` read only when `rd` is not `x0`; the set and clear forms read, then write, as on the RTL (`snax-csr`: 0 errors). A pending write stalls until its answer; a pending read is fatal.
 - **Loads.** One integer load in flight; load to next load 4 cycles from L1, 14 from DRAM, as on the RTL (`core_latency` `tcdm` 2, `narrow` 6). A pending load lets the core go on until its next memory access or a use of its register.
 - **Instruction fetch** (open item 65). The RTL's L0 cache prefetches the next line and taken branches' targets, GVSoC's `Hierarchical_cache` does not: more misses here, fewer cycles each. A start write and its loads in one cache line (`.balign 32`) give `core-tcdm`'s `core_vs_reader` the RTL's 18.
-- **Other core timing** (open items 66, 67, 70, 71), hit by no measured loop: `dmstati` is polled every 2 cycles here, every 5 on the RTL; a SNAX CSR poll every 6 here, 5 there; atomics to DRAM are one access here, a read-modify-write on the RTL testbench (the exit barrier about 50 cycles shorter); a store or AMO after a pending L1 load waits for its data; an L1 load after a DRAM load reaches the crossbar up to 13 cycles early.
+- **Other core timing** (snax-forge's open item 67), hit by no measured loop: `dmstati` is polled every 2 cycles here, every 5 on the RTL; a SNAX CSR poll every 6 here, 5 there; atomics to DRAM are one access here, a read-modify-write on the RTL testbench (the exit barrier about 50 cycles shorter); a store or AMO after a pending L1 load waits for its data; an L1 load after a DRAM load reaches the crossbar up to 13 cycles early.
 - **The host.** HTIF polls `tohost` every 1000 cycles, in zero time (`htif_poll_backdoor`); a `printf` waits on that grid. snRuntime zeroes `.bss` before `main`, so a larger `.bss` moves the program's start.
 
 ## The DMA
@@ -61,7 +61,7 @@ GVSoC in `UPSTREAM.md`; snax_cluster (the `sw/` copy and the RTL) in `sw/README.
 
 ## The comparison with snax_cluster's RTL
 
-Each accelerator's `forge counter` and `forge data: 0 errors` must be equal, the window (`forge cycles`) within about 10 % (per bundle: snax-forge's open item 95); the gap is in the cores and the DMA; on vecadd the RTL is a fixed 13 to 14 cycles longer at N = 64 and 512.
+Each accelerator's `forge counter` and `forge data: 0 errors` must be equal, the window (`forge cycles`) within about 10 % (per bundle: snax-forge STATUS, "The local RTL check"); the gap is in the cores and the DMA; on vecadd the RTL is a fixed 13 to 14 cycles longer at N = 64 and 512.
 
 ## GVSoC itself
 
