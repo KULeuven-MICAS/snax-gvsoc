@@ -2130,7 +2130,7 @@ def _copied_words(entry: str, port: Port, copies: tuple, channels: int, mover: s
 
 
 def _drain_words(entry: str, port: Port, words: int, channels: int, mover: str):
-    """A drained output's writer (D237): num_channel B, the widest type's words in P_0 parts of
+    """A drained output's writer: num_channel B, the widest type's words in P_0 parts of
     B, so B x P_0 is them; a narrower type's parts SnaxGroup checks against its retyper."""
     if channels * port.drain_parts[0] != words:
         return (f'{entry}: a drained output of {words} 64-bit words in {port.drain_parts[0]} '

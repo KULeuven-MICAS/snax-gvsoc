@@ -449,7 +449,7 @@ class OneUnit(unittest.TestCase):
 
 
 class HeldSeed(unittest.TestCase):
-    """The held seeds (D226, D236 ahead) and drained outputs (D237) against their group cases,
+    """The held seeds, before their job or a job ahead, and the drained outputs against their cases,
     the expectations written by hand that tb.cpp checks the C++ rule against and snax-forge's
     Chisel its GroupCtrl: one unit alone each, its unit line's options (parts, seed_jobs, ahead,
     drain), the pop and drain columns."""
