@@ -1,0 +1,41 @@
+{
+ "design": "mlp_int_v5_1",
+ "design_point": "out/design/mlp_int_v5_1_held/design_point.json",
+ "symbols": {"D0": 16, "D1": 16, "D2": 16, "D3": 16},
+ "cluster": "snax_forge.hjson",
+ "files": ["snax_forge.hjson", "snax_forge_mlp_int_v5_1_streamer_layer1.hjson", "accelerator.json", "include/streamer_layer1_csr_addr_map.h", "include/layer1_csr.h", "include/snitch_cluster_cfg.h", "include/snitch_cluster_addrmap.h", "data.h", "main.c", "obs_marks.json", "manifest.json"],
+ "program": "main.c",
+ "trace": "snax_acc0/group_layer1",
+ "csrs": {
+  "streamers": [{"name": "layer1", "first": 960, "last": 992, "trace": "snax_acc0/streamer_layer1"}],
+  "accelerator": {
+   "LAYER1_RW_START": 993,
+   "LAYER1_RW_JOBS": 994,
+   "LAYER1_RW_SUM1_JOB_BEATS": 995,
+   "LAYER1_RW_SUM1_SEED_JOBS": 996,
+   "LAYER1_RW_REQUANT1_D": 997,
+   "LAYER1_RW_REQUANT1_LO": 998,
+   "LAYER1_RW_REQUANT1_HI": 999,
+   "LAYER1_RW_REQUANT1_OUT_TYPE": 1000,
+   "LAYER1_RO_STATUS": 1001,
+   "LAYER1_RO_BUSY_COUNTER": 1002
+  }
+ },
+ "tasks": [
+  {
+   "name": "tmp1_mult_layer1",
+   "beats": 4,
+   "csrs": {"JOBS": 2, "SUM1_JOB_BEATS": 2, "SUM1_SEED_JOBS": 1, "REQUANT1_OUT_TYPE": 1}
+  },
+  {
+   "name": "tmp9_mult_layer1",
+   "beats": 4,
+   "csrs": {"JOBS": 2, "SUM1_JOB_BEATS": 2, "SUM1_SEED_JOBS": 1, "REQUANT1_OUT_TYPE": 1}
+  },
+  {
+   "name": "tmp17_mult_layer1",
+   "beats": 4,
+   "csrs": {"JOBS": 2, "SUM1_JOB_BEATS": 2, "SUM1_SEED_JOBS": 1, "REQUANT1_OUT_TYPE": 0}
+  }
+ ]
+}

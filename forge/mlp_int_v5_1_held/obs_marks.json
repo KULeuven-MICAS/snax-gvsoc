@@ -1,0 +1,92 @@
+[
+ {
+  "mark": 1,
+  "kind": "dma_in",
+  "label": "dma load_w1"
+ },
+ {
+  "mark": 2,
+  "kind": "dma_in",
+  "label": "dma load_x"
+ },
+ {
+  "mark": 3,
+  "kind": "dma_in",
+  "label": "dma load_b1"
+ },
+ {
+  "mark": 4,
+  "kind": "streamer_config",
+  "label": "streamer config layer1"
+ },
+ {
+  "mark": 5,
+  "kind": "acc_config",
+  "label": "acc config layer1"
+ },
+ {
+  "mark": 6,
+  "kind": "run",
+  "label": "run layer1"
+ },
+ {
+  "mark": 7,
+  "kind": "dma_in",
+  "label": "dma load_w2"
+ },
+ {
+  "mark": 8,
+  "kind": "dma_in",
+  "label": "dma load_b2"
+ },
+ {
+  "mark": 9,
+  "kind": "streamer_config",
+  "label": "streamer config layer1"
+ },
+ {
+  "mark": 10,
+  "kind": "acc_config",
+  "label": "acc config layer1"
+ },
+ {
+  "mark": 11,
+  "kind": "run",
+  "label": "run layer1"
+ },
+ {
+  "mark": 12,
+  "kind": "dma_in",
+  "label": "dma load_w3"
+ },
+ {
+  "mark": 13,
+  "kind": "dma_in",
+  "label": "dma load_b3"
+ },
+ {
+  "mark": 14,
+  "kind": "streamer_config",
+  "label": "streamer config layer1"
+ },
+ {
+  "mark": 15,
+  "kind": "acc_config",
+  "label": "acc config layer1"
+ },
+ {
+  "mark": 16,
+  "kind": "run",
+  "label": "run layer1"
+ },
+ {
+  "mark": 17,
+  "kind": "dma_out",
+  "label": "dma store_out"
+ },
+ {
+  "mark": 18,
+  "kind": "check",
+  "label": "check"
+ }
+]
