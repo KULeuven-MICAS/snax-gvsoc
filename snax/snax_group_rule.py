@@ -110,6 +110,21 @@ later cycle; every other job fires from the register and never reads the port. N
 pops start once the unit is at that job's first beat and has firings left, so a load adds P
 cycles. A pop is busy; a part missing when wanted is stall_in. ``pops`` lists, per cycle, whether
 each held seed (in unit order) popped a part.
+
+A held seed loaded ahead, ``seed_ahead`` (true, with ``seed_parts``): a second register takes the
+next load's parts, popped one a cycle while it is free, the seed has a beat and the run has loads
+left, so load 0 from the start and each later one during the jobs before it. It is free once its
+load is swapped in, in that swap's cycle too. A load is swapped in by its first job's first
+firing, which waits until the load is whole (stall_in while a part is missing), so only the run's
+first load costs P cycles before a firing, and a job of fewer beats than P waits for the rest.
+
+A drained output, ``drain`` (true, on a chain's sink without a bank): its results go into a
+register that leaves in P parts, ``drain`` per unit to ``run`` (the parts at the run's type), one
+a cycle while the output is ready, from the cycle after the push. The unit has room for a push
+only when the register is empty or its last part leaves in that cycle, so a job that ends before
+the previous drain is out waits (stall_out). A part sent is busy, a part held for the writer
+stall_out, and the run ends once the register is empty. ``drains`` lists, per cycle, whether each
+drained output (in unit order) sent a part.
 """
 
 
@@ -267,10 +282,15 @@ class GroupRule:
                                      f"has {rows} row(s) and the link depth {e['depth']}; a held "
                                      "link is a buffer into a bank")
             parts = u.get("seed_parts", 0)
-            if not isinstance(parts, int) or parts < 0 or (parts and (not u.get("seed")
-                                                                     or rows > 1)):
+            if (not isinstance(parts, int) or parts < 0
+                    or (parts and (not u.get("seed") or rows > 1))
+                    or (u.get("seed_ahead") and not parts)):  # fmt: skip
                 raise GroupError(f"unit {u['name']}: seed_parts {parts!r}; a held seed is a "
-                                 "seeded unit's, not a bank's, in one part or more")
+                                 "seeded unit's, not a bank's, in one part or more, and only a "
+                                 "held seed is loaded ahead")
+            if u.get("drain") and (self.outs[k] or rows > 1):
+                raise GroupError(f"unit {u['name']}: drain; a drained output is a chain's "
+                                 "sink's, not a bank's")
             for j in hold:
                 if rows == 1 and "hold_beats" not in u:
                     raise GroupError(f"unit {u['name']}: input {j} held, but it has neither a "
@@ -350,7 +370,8 @@ class GroupRule:
             n[k] = n[e["dst"]] // per * job_beats[k]  # a held link: one result a bank row
         return n
 
-    def run(self, jobs, job_beats, valid, ready, cycles, d_out=1, d_in=(), seed_jobs=None):
+    def run(self, jobs, job_beats, valid, ready, cycles, d_out=1, d_in=(), seed_jobs=None,
+            drain=None):
         """Steps a run started in cycle 0 for ``cycles`` cycles: valid(c) the outer inputs'
         valids (a unit with outer inputs has its beat when all are 1), ready(c) the outer
         outputs' (a scalar for one output), ``d_out`` a scalar for all or one per output;
@@ -360,7 +381,8 @@ class GroupRule:
         1). Rows of (valids, ready, per unit (fire, give), per link its occupancy, busy,
         class, notes) and the run's last cycle E (None when it does not end); ``sent`` per
         cycle per output whether a word went to its writer, ``took`` per sliced input, ``loads``
-        per halo, ``pops`` per held seed; ``seed_jobs`` each unit's SEED_JOBS (None: 1 each)."""
+        per halo, ``pops`` per held seed, ``drains`` per drained output; ``seed_jobs`` each unit's
+        SEED_JOBS (None: 1 each), ``drain`` each drained unit's parts this run (None: 1 each)."""
         n, links, outs = len(self.units), self.links, self.outputs
         jobs_o = self._per_output(jobs, "jobs")
         d_out = (self._per_output(d_out, "d_out") if isinstance(d_out, (list, tuple))
@@ -375,7 +397,12 @@ class GroupRule:
         seed_jobs = [1] * n if seed_jobs is None else list(seed_jobs)
         seed_units = [k for k, u in enumerate(self.units) if u.get("seed_parts")]
         loads, part = [0] * n, [0] * n  # a held seed's loads made, its next load's parts popped
-        self.pops = []
+        swaps = [0] * n  # ahead: the loads swapped in
+        total = [0] * n  # a held seed's loads this run
+        drain = [1] * n if drain is None else list(drain)
+        drain_units = [k for k, u in enumerate(self.units) if u.get("drain")]
+        left = [0] * n  # a drained output's parts still in its register
+        self.pops, self.drains = [], []
         rows, end = [], None
         empty = 0 in jobs_o or 0 in job_beats
         for k, u in enumerate(self.units):
@@ -384,6 +411,10 @@ class GroupRule:
                                  f"{u['rows']} rows")
         results = [0 if empty else firings_per_run[k] // job_beats[k] * self.units[k].get("rows", 1)
                    for k in outs]  # fmt: skip
+        for k, u in enumerate(self.units):
+            if u.get("seed_parts") and not empty:
+                f = max(seed_jobs[k], 1)
+                total[k] = -(-(firings_per_run[k] // job_beats[k]) // f)
         pushes, slice_ = [0] * len(outs), [0] * len(outs)
         self.sent = []
         # each place in valid(c): its first unit and whether it is that unit's seed
@@ -408,6 +439,7 @@ class GroupRule:
             if not busy:
                 rows.append((v, r, [(0, 0)] * n, list(occ) + list(focc), 0, "-", "idle"))
                 self.pops.append([0] * len(seed_units))
+                self.drains.append([0] * len(drain_units))
                 self.sent.append([0] * len(outs))
                 self.took.append([0] * len(sliced))
                 self.loads.append([0] * len(self.halos))
@@ -441,7 +473,8 @@ class GroupRule:
             blocked = set()
             while True:
                 step = self._decide(c, ins, blocked, fired, lane, slots, last, occ,
-                                    firings_per_run, job_beats, r_o, sending, focc, seen, hl)
+                                    firings_per_run, job_beats, r_o, sending, focc, seen, hl,
+                                    left)
                 held = {k for f in self.forks if not all(step["fire"][k] for k, _ in f)
                         for k, _ in f if step["fire"][k]}
                 # a fork with a buffered branch takes a beat only when the buffer has room
@@ -454,10 +487,22 @@ class GroupRule:
                     break
                 blocked |= held
             out, notes = [None] * n, list(step["notes"])
-            # NB (D226): a held seed's load pops a part a cycle, before the job it seeds
-            seed_pop = [loading[k] and fired[k] < firings_per_run[k] and bool(seeds[k])
-                        for k in range(n)]  # fmt: skip
+            # NB (D236): ahead, a load's first job's first firing swaps it in
+            swap = [bool(u.get("seed_ahead")) and step["fire"][k]
+                    and fired[k] % job_beats[k] == 0
+                    and fired[k] // job_beats[k] % max(seed_jobs[k], 1) == 0
+                    for k, u in enumerate(self.units)]  # fmt: skip
+            # NB (D226): a held seed's load pops a part a cycle, before the job it seeds;
+            # NB (D236): ahead, whenever the next register is free and loads are left
+            seed_pop = [(bool(seeds[k]) and loads[k] < total[k]
+                         and loads[k] == swaps[k] + int(swap[k]))
+                        if u.get("seed_ahead") else
+                        (loading[k] and fired[k] < firings_per_run[k] and bool(seeds[k]))
+                        for k, u in enumerate(self.units)]  # fmt: skip
             for k in seed_units:
+                if swap[k]:
+                    notes.append(f"{self.units[k]['name']} swaps in load {swaps[k]}")
+                    swaps[k] += 1
                 if seed_pop[k]:
                     notes.append(f"{self.units[k]['name']} pops part {part[k]} of load "
                                  f"{loads[k]}")
@@ -465,6 +510,14 @@ class GroupRule:
                     if part[k] == self.units[k]["seed_parts"]:
                         part[k], loads[k] = 0, loads[k] + 1
             self.pops.append([int(seed_pop[k]) for k in seed_units])
+            # NB (D237): a push loads the drain register, each part sent empties one
+            sent_part = step["drain"]
+            for k in drain_units:
+                if sent_part[k]:
+                    notes.append(f"{self.units[k]['name']} drains part "
+                                 f"{drain[k] - left[k]}")
+                left[k] = drain[k] if step["push"][k] else left[k] - int(sent_part[k])
+            self.drains.append([int(sent_part[k]) for k in drain_units])
             for k in reversed(self.order):
                 u = self.units[k]
                 fire, push, read = step["fire"][k], step["push"][k], step["read"][k]
@@ -518,10 +571,11 @@ class GroupRule:
             for i, e in enumerate(self.fork_links):
                 head = self.forks[e["fork"]][0][0]
                 focc[i] += int(step["fire"][head]) - int(step["fire"][e["dst"]])
-            cls = ("stall_out" if any(step["frozen"][k] for k in outs) else
+            cls = ("stall_out" if any(step["frozen"][k] for k in outs) or step["drain_held"] else
                    "busy" if step["busy"] or any(seed_pop) else "stall_in" if step["waits"]
                    else "flush")
-            done = (all(fired[k] == firings_per_run[k] and not any(slots[k]) for k in range(n))
+            done = (all(fired[k] == firings_per_run[k] and not any(slots[k]) and not left[k]
+                        for k in range(n))
                     and not any(occ) and not any(focc)
                     and all(i == nk + held for i, (_, _, nk, held) in zip(hl, halo)))
             if done:
@@ -542,7 +596,7 @@ class GroupRule:
         return any(h["input"] == "link" and self.ins[h["dst"]] == [i] for h in self.halos)
 
     def _decide(self, c, ins, blocked, fired, lane, slots, last, occ, firings_per_run,
-                job_beats, ready, sending, focc=(), seen=(), hl=()):
+                job_beats, ready, sending, focc=(), seen=(), hl=(), dleft=None):
         """One cycle's choices, changing no state: the forward pass (what each unit offers)
         and the backward pass (room, frozen, fire, push, read), the units in ``blocked`` not
         firing; per halo whether it fills (a load with no firing)."""
@@ -586,9 +640,16 @@ class GroupRule:
         busy_cls, waits = any(fills), fill_waits
         frozen, fires, seeded, takes = [False] * n, [False] * n, [False] * n, [False] * n
         pushes, reads = [False] * n, [False] * n
+        drains, drain_held = [False] * n, False
         for k in reversed(self.order):
             u = self.units[k]
             mine = ready[outs.index(k)] or not sending[outs.index(k)] if k in outs else True
+            if u.get("drain"):  # NB (D237): a part sent while ready; a push when it is free
+                ok = bool(ready[outs.index(k)])
+                drains[k] = dleft[k] > 0 and ok
+                mine = dleft[k] == 0 or (dleft[k] == 1 and drains[k])
+                busy_cls = busy_cls or drains[k]
+                drain_held = drain_held or (dleft[k] > 0 and not ok)
 
             def taken(i):  # out-edge i's consumer takes its beat: a firing, a held take, a
                 d = links[i]["dst"]  # halo's pop (a fill load or a firing, with source left)
@@ -630,4 +691,4 @@ class GroupRule:
             fires[k], pushes[k], reads[k] = fire, push, read
         return {"fire": fires, "push": pushes, "read": reads, "frozen": frozen, "gives": gives,
                 "seeded": seeded, "takes": takes, "notes": notes, "busy": busy_cls, "waits": waits,
-                "fills": fills}
+                "fills": fills, "drain": drains, "drain_held": drain_held}

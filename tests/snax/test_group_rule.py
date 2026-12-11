@@ -3,8 +3,8 @@
 # Licensed under the Apache License, Version 2.0, see LICENSE for details.
 # SPDX-License-Identifier: Apache-2.0
 """snax/snax_group_rule.py: the dot variants against the control rule's formulas, the groups it refuses,
-one unit against the unit cases (tests/snax/unit/cases) and a held seed against its hand-written
-group case (tests/snax/group/cases/held_seed_p2_f3.txt).
+one unit against the unit cases (tests/snax/unit/cases) and the held seeds and drained outputs
+against their hand-written group cases (tests/snax/group/cases/held_seed_*.txt, drain_*.txt).
 
     python3 -m unittest discover -s tests/snax -p 'test_*.py'
 """
@@ -449,40 +449,72 @@ class OneUnit(unittest.TestCase):
 
 
 class HeldSeed(unittest.TestCase):
-    """A held seed against tests/snax/group/cases/held_seed_p2_f3.txt, the
-    expectation written by hand that tb.cpp checks the C++ rule against: a seeded Mac alone, its
-    seed in 2 parts a load, SEED_JOBS 3, JOBS 6."""
+    """The held seeds (D226, D236 ahead) and drained outputs (D237) against their group cases,
+    the expectations written by hand that tb.cpp checks the C++ rule against and snax-forge's
+    Chisel its GroupCtrl: one unit alone each, its unit line's options (parts, seed_jobs, ahead,
+    drain), the pop and drain columns."""
 
-    CASE = GROUP_CASES / "held_seed_p2_f3.txt"
+    CASES = {"held_seed_p2_f3": 18, "held_seed_ahead_p2_f3": 17, "drain_p4_f3": 17,
+             "held_seed_ahead_drain_p3_d2": 14}
 
     def mac(self, **kw):
         return GroupRule([dict(unit("mac", L=1, inputs=3), **{"seed": True, **kw})], [])
 
-    def test_the_hand_written_case(self):
-        head, cycles = {}, []
-        lines = iter(self.CASE.read_text().splitlines())
-        for raw in lines:
-            line = raw.split("#")[0].split()
-            if line == ["cycles"]:
-                break
-            if line:
-                head[line[0]] = line[1:]
-        for raw in lines:
-            line = raw.split("#")[0].replace("|", " ").split()
-            if line:
-                cycles.append([int(x) for x in line])
-        u = head["unit"]
-        opt = dict(zip(u[12::2], map(int, u[13::2])))
-        rule = self.mac(seed_parts=opt["parts"])
-        rows, end = rule.run(int(head["jobs"][0]), [int(u[9])], lambda c: cycles[c][:3],
-                             lambda c: cycles[c][3], len(cycles), seed_jobs=[opt["seed_jobs"]])
-        got = [[*r[2][0], *p, r[4]] for r, p in zip(rows, rule.pops)]
-        self.assertEqual(got, [c[4:] for c in cycles])
-        cls = totals(rows)
-        run = (f"index=0 firings={sum(r[2][0][0] for r in rows)} "
-               + " ".join(f"{k}={cls[k]}" for k in CLASSES))
-        self.assertEqual(head["expect"], ["run", *run.split()])
-        self.assertEqual(end, 18)
+    def test_the_hand_written_cases(self):
+        for name, last in self.CASES.items():
+            with self.subTest(case=name):
+                head, cycles = {}, []
+                lines = iter((GROUP_CASES / f"{name}.txt").read_text().splitlines())
+                for raw in lines:
+                    line = raw.split("#")[0].split()
+                    if line == ["cycles"]:
+                        break
+                    if line:
+                        head[line[0]] = line[1:]
+                for raw in lines:
+                    line = raw.split("#")[0].replace("|", " ").split()
+                    if line:
+                        cycles.append([int(x) for x in line])
+                u = head["unit"]
+                opt = dict(zip(u[12::2], map(int, u[13::2])))
+                cfg = dict(unit(u[0], L=int(u[3]), inputs=int(u[11])), seed=bool(opt.get("seed")))
+                cfg.update({k: v for k, v in (("seed_parts", opt.get("parts")),
+                                              ("seed_ahead", bool(opt.get("ahead"))),
+                                              ("drain", bool(opt.get("drain")))) if v})
+                rule = GroupRule([cfg], [])
+                ins = int(u[11])
+                rows, end = rule.run(int(head["jobs"][0]), [int(u[9])], lambda c: cycles[c][:ins],
+                                     lambda c: cycles[c][ins], len(cycles),
+                                     seed_jobs=[opt.get("seed_jobs", 1)],
+                                     drain=[opt.get("drain", 1)])
+                got = [[*r[2][0], *(p if "parts" in opt else []),
+                        *(d if "drain" in opt else []), r[4]]
+                       for r, p, d in zip(rows, rule.pops, rule.drains)]
+                self.assertEqual(got, [c[ins + 1:] for c in cycles])
+                cls = totals(rows)
+                run = (f"index=0 firings={sum(r[2][0][0] for r in rows)} "
+                       + " ".join(f"{k}={cls[k]}" for k in CLASSES))
+                self.assertEqual(head["expect"], ["run", *run.split()])
+                self.assertEqual(end, last)
+
+    def test_ahead_pays_only_the_first_load(self):
+        """Every seed there and P at most T F: E - s is the unheld run's J T + L plus P once."""
+        for parts, seed_jobs, jobs in ((1, 1, 3), (2, 1, 6), (2, 3, 6), (4, 2, 6)):
+            rule = self.mac(seed_parts=parts, seed_ahead=True)
+            rows, end = rule.run(jobs, [2], lambda c: (1, 1, 1), lambda c: 1, 64,
+                                 seed_jobs=[seed_jobs])
+            with self.subTest(parts=parts, seed_jobs=seed_jobs):
+                self.assertEqual(end, jobs * 2 + 1 + parts)
+                self.assertEqual(sum(p[0] for p in rule.pops), parts * -(-jobs // seed_jobs))
+
+    def test_a_drain_within_its_job_adds_its_parts_once(self):
+        """Every input there and P at most T: E - s is the undrained run's J T + L plus P."""
+        for parts, t, jobs in ((1, 1, 3), (2, 2, 4), (4, 4, 2), (3, 8, 3)):
+            rule = GroupRule([dict(unit("sum", L=1, inputs=1), drain=True)], [])
+            rows, end = rule.run(jobs, [t], lambda c: (1,), lambda c: 1, 64, drain=[parts])
+            with self.subTest(parts=parts, t=t):
+                self.assertEqual(end, jobs * t + 1 + parts)
+                self.assertEqual(sum(d[0] for d in rule.drains), parts * jobs)
 
     def test_a_load_adds_its_parts(self):
         """Every seed there: E - s is the unheld run's J T + L plus P cycles a load."""
@@ -498,9 +530,16 @@ class HeldSeed(unittest.TestCase):
         for kw, text in (({"seed_parts": 2, "seed": False}, "seed_parts 2; a held seed is a "
                           "seeded unit's"),
                          ({"seed_parts": 2, "rows": 2}, "not a bank's"),
-                         ({"seed_parts": -1}, "one part or more")):
+                         ({"seed_parts": -1}, "one part or more"),
+                         ({"seed_ahead": True}, "only a held seed is loaded ahead"),
+                         ({"drain": True, "rows": 2}, "a drained output is a chain's sink's")):
             with self.subTest(kw=kw), self.assertRaisesRegex(GroupError, text):
                 self.mac(**kw)
+
+    def test_a_drain_on_a_linked_unit_is_refused(self):
+        with self.assertRaisesRegex(GroupError, "a drained output is a chain's sink's"):
+            GroupRule([dict(unit("mul"), drain=True), unit("sum", L=1, inputs=0)],
+                      [link("mul", "sum")])
 
 
 if __name__ == "__main__":

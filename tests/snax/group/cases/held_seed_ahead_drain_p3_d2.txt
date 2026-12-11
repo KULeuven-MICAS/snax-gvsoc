@@ -1,0 +1,27 @@
+# sum (TreeAccumulate, T 2, seeded) alone, JOBS 3, its seed held and loaded ahead in 3 parts a load, SEED_JOBS 1 (a load a job, batch 1), and its output drained in 2 parts: mlp_int_v5_1's sum at its smallest
+# written by hand: a job of 2 beats is shorter than a load's 3 parts, so jobs 1 and 2 each wait a cycle for their load's last part; each drain of 2 parts leaves while the next job runs
+# busy cycles E - s = 14: the plain run's 7 (J T + L) + load 0's 3 parts + 2 cycles jobs 1 and 2 wait + the last drain's 2 parts
+
+unit sum TreeAccumulate latency 1 ii 1 span 1 t 2 inputs 2 seed 1 parts 3 seed_jobs 1 ahead 1 drain 2
+jobs 3
+start 0 taken
+expect run index=0 firings=6 busy=13 stall_in=0 stall_out=0 flush=1
+
+# a sum.seed ready | sum fire give | pop | drain | busy
+cycles
+1 1 1 | 0 0 | 0 | 0 | 0    # 0: idle
+1 1 1 | 0 0 | 1 | 0 | 1    # 1: sum pops part 0 of load 0
+1 1 1 | 0 0 | 1 | 0 | 1    # 2: sum pops part 1 of load 0
+1 1 1 | 0 0 | 1 | 0 | 1    # 3: sum pops part 2 of load 0
+1 1 1 | 1 0 | 1 | 0 | 1    # 4: sum fires 0, swaps in load 0 (job 0); pops part 0 of load 1
+1 1 1 | 1 0 | 1 | 0 | 1    # 5: sum fires 1 (gives); pops part 1 of load 1
+1 1 1 | 0 1 | 1 | 0 | 1    # 6: sum pushes into the register; pops part 2 of load 1, job 1 waits for it
+1 1 1 | 1 0 | 1 | 1 | 1    # 7: sum fires 2, swaps in load 1 (job 1); pops part 0 of load 2; drains part 0
+1 1 1 | 1 0 | 1 | 1 | 1    # 8: sum fires 3 (gives); pops part 1 of load 2; drains part 1
+1 1 1 | 0 1 | 1 | 0 | 1    # 9: sum pushes; pops part 2 of load 2, job 2 waits for it
+1 1 1 | 1 0 | 0 | 1 | 1    # 10: sum fires 4, swaps in load 2 (job 2); drains part 0
+1 1 1 | 1 0 | 0 | 1 | 1    # 11: sum fires 5 (gives); drains part 1
+1 1 1 | 0 1 | 0 | 0 | 1    # 12: sum pushes its last result (flush)
+1 1 1 | 0 0 | 0 | 1 | 1    # 13: drains part 0
+1 1 1 | 0 0 | 0 | 1 | 1    # 14: drains part 1, the register empty: the run ends
+1 1 1 | 0 0 | 0 | 0 | 0    # 15: idle

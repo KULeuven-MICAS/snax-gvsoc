@@ -59,7 +59,10 @@
 // compared (the case's pop columns), and a seeded Mac alone fills a register
 // from the parts, part p the words [p w / P, (p + 1) w / P) of the seed's w,
 // load m's seed seed_of(m * 4 + l), and starts each job from it: job j's
-// result must be load j / F's seed + its products.
+// result must be load j / F's seed + its products. With ahead 1 the parts go
+// into a second register, which the rule's swap makes the seed (before that
+// cycle's pop). A unit with drain P drains its output in P parts: each cycle's
+// part sent is compared (the case's drain columns).
 //
 //   tb CASE...
 //
@@ -90,6 +93,7 @@ struct UnitLine
     std::vector<int> hold;  // the held ones among them
     uint32_t hold_beats = 1;    // without a bank: its HOLD_BEATS H (cfg.hold_beats)
     uint32_t seed_jobs = 1; // a held seed's (cfg.seed_parts > 0) SEED_JOBS: jobs a load
+    uint32_t drain = 0;     // a drained output's parts (cfg.drain)
 };
 
 struct CycleLine
@@ -101,6 +105,7 @@ struct CycleLine
     std::vector<int> loads;         // per halo, a load
     std::vector<int> took;          // with din: per sliced input, a word taken from its reader
     std::vector<int> pops;          // with parts: per held seed, a part popped
+    std::vector<int> drains;        // with drain: per drained output, a part sent
     int sent = 0;                   // with dout: a word went to the writer
     int busy = 0;
     int lineno = 0;
@@ -221,6 +226,20 @@ static std::vector<size_t> held_seeds(const Case &c)
     return out;
 }
 
+// The units whose output is drained (drain P), in unit order: the drain columns
+static std::vector<size_t> drained(const Case &c)
+{
+    std::vector<size_t> out;
+    for (size_t k = 0; k < c.units.size(); k++)
+    {
+        if (c.units[k].cfg.drain)
+        {
+            out.push_back(k);
+        }
+    }
+    return out;
+}
+
 static int valid_columns(Case &c)
 {
     c.place.assign(c.units.size(), {});
@@ -278,9 +297,10 @@ static bool parse(const std::string &path, Case &c)
             {
                 buffers += e.depth > 0;
             }
-            size_t held = held_seeds(c).size();
+            size_t held = held_seeds(c).size(), nb_drained = drained(c).size();
             size_t want = 2 + c.units.size() + (buffers ? 1 : 0) + (c.halos.empty() ? 0 : 1) +
-                (c.din.empty() ? 0 : 1) + (held ? 1 : 0) + (c.dout > 1 ? 1 : 0);
+                (c.din.empty() ? 0 : 1) + (held ? 1 : 0) + (nb_drained ? 1 : 0) +
+                (c.dout > 1 ? 1 : 0);
             CycleLine l;
             l.lineno = lineno;
             ok = cols.size() == want;
@@ -326,6 +346,12 @@ static bool parse(const std::string &path, Case &c)
                         (c.halos.empty() ? 0 : 1) + (c.din.empty() ? 0 : 1)]);
                     ok = l.pops.size() == held;
                 }
+                if (ok && nb_drained)
+                {
+                    l.drains = ints(cols[1 + c.units.size() + (buffers ? 1 : 0) +
+                        (c.halos.empty() ? 0 : 1) + (c.din.empty() ? 0 : 1) + (held ? 1 : 0)]);
+                    ok = l.drains.size() == nb_drained;
+                }
                 if (ok && c.dout > 1)
                 {
                     std::vector<int> sent = ints(cols[cols.size() - 2]);
@@ -341,7 +367,7 @@ static bool parse(const std::string &path, Case &c)
         else if (key == "unit")
         {
             // unit NAME DATAPATH latency L ii N span S t T inputs I [seed 1] [rows R]
-            // [hold_beats H] [hold J]... [parts P seed_jobs F]
+            // [hold_beats H] [hold J]... [parts P seed_jobs F [ahead 1]] [drain P]
             UnitLine u;
             std::string k1, k2, k3, k4, k5, k6;
             ok = (bool)(ss >> u.name >> u.datapath >> k1 >> u.cfg.latency >> k2 >> u.cfg.ii >> k3
@@ -375,6 +401,17 @@ static bool parse(const std::string &path, Case &c)
                 else if (k6 == "seed_jobs")
                 {
                     u.seed_jobs = x;
+                    ok = ok && x >= 1;
+                }
+                else if (k6 == "ahead")
+                {
+                    u.cfg.seed_ahead = x == 1;
+                    ok = ok && (x == 0 || x == 1);
+                }
+                else if (k6 == "drain")
+                {
+                    u.drain = x;
+                    u.cfg.drain = true;
                     ok = ok && x >= 1;
                 }
                 else if (k6 == "hold_beats")
@@ -1427,15 +1464,16 @@ static std::string configure(const Case &c, SnaxGroupRule &rule)
 static int run(const Case &c)
 {
     SnaxGroupRule rule;
-    std::vector<uint32_t> ts, rows_of, hold_of, seed_jobs;
+    std::vector<uint32_t> ts, rows_of, hold_of, seed_jobs, drain_of;
     for (const UnitLine &u : c.units)
     {
         ts.push_back(u.t);
         rows_of.push_back(u.cfg.rows);
         hold_of.push_back(u.hold_beats);
         seed_jobs.push_back(u.seed_jobs);
+        drain_of.push_back(u.drain);
     }
-    const std::vector<size_t> held = held_seeds(c);
+    const std::vector<size_t> held = held_seeds(c), drains = drained(c);
     std::string refused = configure(c, rule);
     if (!refused.empty())
     {
@@ -1469,6 +1507,7 @@ static int run(const Case &c)
     std::vector<std::vector<int64_t>> job_sums;
     // a held seed's: its register, filled part by part, and the loads made
     std::vector<uint64_t> seed_reg(snax_words(LANES, MAC_OUT), 0);
+    std::vector<uint64_t> next_reg(seed_reg.size(), 0);     // ahead: the next load's register
     uint32_t seed_loads = 0;
     int head_fired = 0, pushed = 0;
     // a head that holds b without a bank: the b it took last and the takes so far
@@ -1535,7 +1574,7 @@ static int run(const Case &c)
         if (cycle == c.start_cycle)
         {
             SnaxGroupRule::Start answer = rule.start(cycle, c.jobs, ts, rows_of, hold_of,
-                seed_jobs);
+                seed_jobs, drain_of);
             if (answer == SnaxGroupRule::TAKEN)
             {
                 run_busy = 0;
@@ -1715,12 +1754,18 @@ static int run(const Case &c)
                     snax_lane_set(seed.data(), MAC_OUT.width, lane, seed_of(
                         (parts ? seed_loads : job) * LANES + lane));
                 }
+                const bool ahead = c.units[0].cfg.seed_ahead;
+                if (ahead && step.units[0].swap)
+                {
+                    seed_reg = next_reg;    // the swap reads the parts before this cycle's pop
+                }
                 if (parts && step.units[0].pop)
                 {
-                    // the part's words of the load's seed beat into the register
+                    // the part's words of the load's seed beat into the register (ahead: the
+                    // next load's)
                     size_t w = seed_reg.size() / parts, p = step.units[0].part;
                     std::copy(seed.begin() + p * w, seed.begin() + (p + 1) * w,
-                        seed_reg.begin() + p * w);
+                        (ahead ? next_reg : seed_reg).begin() + p * w);
                     seed_loads += p + 1 == (size_t)parts;
                 }
                 std::vector<const uint64_t *> outer = {ab[0].data(), ab[1].data(),
@@ -1989,6 +2034,15 @@ static int run(const Case &c)
             {
                 fail(c.units[held[h]].name + ": pop " + std::to_string(st.pop) + ", expected " +
                     std::to_string(l.pops[h]));
+            }
+        }
+        for (size_t h = 0; h < drains.size(); h++)
+        {
+            const SnaxGroupRule::UnitStep &st = step.units[drains[h]];
+            if (st.drain != (bool)l.drains[h])
+            {
+                fail(c.units[drains[h]].name + ": drain " + std::to_string(st.drain) +
+                    ", expected " + std::to_string(l.drains[h]));
             }
         }
         if (busy != l.busy)

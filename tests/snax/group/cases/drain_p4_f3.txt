@@ -1,0 +1,30 @@
+# sum (TreeAccumulate, T 3) alone, JOBS 3, its output drained in 4 parts; the writer not ready in cycle 14
+# written by hand: each push loads the drain register, which sends a part a cycle from the cycle after; a job of 3 beats ends while the previous drain has 2 parts left, so the sum holds its result a cycle (stall_out); the last drain's 4 parts follow the last push
+# busy cycles E - s = 17: the undrained run's 10 (J T + L) + 2 cycles the sum holds + the last drain's 4 parts + 1 cycle the writer is not ready
+
+unit sum TreeAccumulate latency 1 ii 1 span 1 t 3 inputs 1 drain 4
+jobs 3
+start 0 taken
+expect run index=0 firings=9 busy=14 stall_in=0 stall_out=3 flush=0
+
+# a ready | sum fire give | drain | busy
+cycles
+1 1 | 0 0 | 0 | 0    # 0: idle
+1 1 | 1 0 | 0 | 1    # 1: sum fires 0
+1 1 | 1 0 | 0 | 1    # 2: sum fires 1
+1 1 | 1 0 | 0 | 1    # 3: sum fires 2 (gives)
+1 1 | 1 1 | 0 | 1    # 4: sum pushes into the empty register; sum fires 3
+1 1 | 1 0 | 1 | 1    # 5: sum fires 4; drains part 0
+1 1 | 1 0 | 1 | 1    # 6: sum fires 5 (gives); drains part 1
+1 1 | 0 0 | 1 | 1    # 7: stall_out: sum holds, 2 parts still in the register; drains part 2
+1 1 | 1 1 | 1 | 1    # 8: drains part 3, so sum pushes; sum fires 6
+1 1 | 1 0 | 1 | 1    # 9: sum fires 7; drains part 0
+1 1 | 1 0 | 1 | 1    # 10: sum fires 8 (gives); drains part 1
+1 1 | 0 0 | 1 | 1    # 11: stall_out: sum holds; drains part 2
+1 1 | 0 1 | 1 | 1    # 12: drains part 3, so sum pushes its last result
+1 1 | 0 0 | 1 | 1    # 13: drains part 0
+1 0 | 0 0 | 0 | 1    # 14: stall_out: the writer not ready, part 1 held
+1 1 | 0 0 | 1 | 1    # 15: drains part 1
+1 1 | 0 0 | 1 | 1    # 16: drains part 2
+1 1 | 0 0 | 1 | 1    # 17: drains part 3, the register empty: the run ends
+1 1 | 0 0 | 0 | 0    # 18: idle

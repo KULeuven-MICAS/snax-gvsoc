@@ -63,6 +63,25 @@
 // job's first beat with firings left, so a load adds P cycles. A pop is busy;
 // a part missing when wanted is stall_in. A held seed is never a bank's.
 //
+// A held seed loaded ahead (UnitCfg::seed_ahead) has a second register, the
+// next load's: its parts are popped while the register is free, one a cycle
+// while the seed has a beat and the run has loads left, so load 0 from the
+// start and each later one during the jobs before it; the register is free
+// once its load is swapped in, in that swap's cycle too (the swap reads the
+// parts before the pop's write). A load is swapped in (UnitStep::swap) by its
+// first job's first firing, which waits until the load is whole (stall_in
+// while its parts are missing), so only the run's first load costs P cycles
+// before a firing and a job of fewer beats than P waits for the rest.
+//
+// A drained output (UnitCfg::drain, a chain's sink without a bank) goes
+// through a register of the result's beat: a push loads it, and it leaves in
+// P parts (the run's drain[k], by the output's type) one a cycle while the
+// writer has room (UnitStep::drain, dpart), from the cycle after the push. The
+// unit has room for a push only when the register is empty or its last part
+// leaves in that cycle, so a job that ends before the previous drain is out
+// waits (stall_out); a part sent is busy, a part held for the writer stall_out,
+// and the run ends once the register is empty, so its last drain adds P cycles.
+//
 // A bank, a unit of rows R > 1 (a Mac's, a chain's sink), keeps R
 // rows of sums, one a firing in turn: its row is d mod ROWS, ROWS (at most R,
 // from its CSR at the start) the rows a run uses, T a multiple of it. first =
@@ -231,7 +250,9 @@ public:
         int rows = 1;           // a bank's rows R: ROWS at most R per run
         bool held = false;      // it has held inputs, taken on a row's first firing
         int seed_parts = 0;     // a held seed's parts P a load (0: not held, module doc)
+        bool seed_ahead = false;    // a held seed's next load popped into a second register
         bool hold_beats = false;    // without a bank: held for H firings, its HOLD_BEATS
+        bool drain = false;     // its outer output drained in parts from a register (module doc)
     };
 
     // An edge: unit from's output into input to_input of unit to (its index among the
@@ -297,6 +318,9 @@ public:
         uint32_t job = 0;       // the job of the beat fired or read in this run: firings / T
         bool pop = false;       // a held seed's part popped from its port into the register
         int part = 0;           // that part's index, 0 to P - 1
+        bool swap = false;      // ahead: the next load's register becomes the seed (its firing)
+        bool drain = false;     // a drained output's part sent to the writer
+        int dpart = 0;          // that part's index, 0 to P - 1
     };
 
     // What one buffer does: its LinkBuffer's load, wslot, rslot (a wire's stays all 0)
@@ -373,11 +397,17 @@ public:
                     "hold_beats";
             }
             if (units[k].seed_parts < 0 || (units[k].seed_parts > 0 &&
-                (!units[k].seeded || units[k].rows > 1)))
+                (!units[k].seeded || units[k].rows > 1)) ||
+                (units[k].seed_ahead && units[k].seed_parts < 1))
             {
                 return "unit " + std::to_string(k) + ": seed_parts " +
                     std::to_string(units[k].seed_parts) + "; a held seed is a seeded unit's, "
-                    "not a bank's, in one part or more";
+                    "not a bank's, in one part or more, and only a held seed is loaded ahead";
+            }
+            if (units[k].drain && (!outs[k].empty() || units[k].rows > 1))
+            {
+                return "unit " + std::to_string(k) + ": drain; a drained output is a chain's "
+                    "sink's, not a bank's";
             }
             if (outs[k].size() > 1)
             {
@@ -609,6 +639,7 @@ public:
         this->job_beats.assign(this->cfg.size(), 1);
         this->rows.assign(this->cfg.size(), 1);
         this->seed_jobs.assign(this->cfg.size(), 1);
+        this->drain.assign(this->cfg.size(), 0);
         this->hold.assign(this->cfg.size(), 1);
         this->firings_per_run.assign(this->cfg.size(), 0);
         for (size_t k = 0; k < this->u.size(); k++)
@@ -680,12 +711,14 @@ public:
 
     // A start of jobs (one per output, in output_units' order), unit k a result every
     // job_beats[k] firings, its bank's ROWS rows[k] (empty: 1 each), its HOLD_BEATS hold[k]
-    // (empty: 1 each), its held seed's SEED_JOBS seed_jobs[k] (empty: 1 each), offered in
-    // cycle; the caller keeps every n_k within 32 bits, each ROWS from 1 to its rows, dividing
-    // its T, and each HOLD_BEATS and SEED_JOBS 1 or more
+    // (empty: 1 each), its held seed's SEED_JOBS seed_jobs[k] (empty: 1 each), its drained
+    // output's parts drain[k] at the run's type (empty: none), offered in cycle; the caller
+    // keeps every n_k within 32 bits, each ROWS from 1 to its rows, dividing its T, each
+    // HOLD_BEATS and SEED_JOBS 1 or more, and a drained unit's parts 1 or more
     Start start(int64_t cycle, const std::vector<uint32_t> &jobs,
         const std::vector<uint32_t> &job_beats, const std::vector<uint32_t> &rows = {},
-        const std::vector<uint32_t> &hold = {}, const std::vector<uint32_t> &seed_jobs = {})
+        const std::vector<uint32_t> &hold = {}, const std::vector<uint32_t> &seed_jobs = {},
+        const std::vector<uint32_t> &drain = {})
     {
         if (!this->idle(cycle))
         {
@@ -711,6 +744,7 @@ public:
         this->hold = hold.empty() ? std::vector<uint32_t>(this->cfg.size(), 1) : hold;
         this->seed_jobs = seed_jobs.empty() ? std::vector<uint32_t>(this->cfg.size(), 1)
             : seed_jobs;
+        this->drain = drain.empty() ? std::vector<uint32_t>(this->cfg.size(), 0) : drain;
         std::vector<uint64_t> n = this->firings_for(jobs, job_beats, this->rows);
         for (size_t k = 0; k < n.size(); k++)
         {
@@ -718,7 +752,14 @@ public:
             this->u[k].firings = 0;
             this->u[k].lane = 0;
             this->u[k].seed_loads = 0;
+            this->u[k].seed_swaps = 0;
             this->u[k].seed_part = 0;
+            this->u[k].drain_left = 0;
+            // a held seed's loads this run: one every SEED_JOBS jobs, the last maybe short
+            uint32_t f = std::max<uint32_t>(this->seed_jobs[k], 1);
+            uint64_t run_jobs = job_beats[k] ? n[k] / job_beats[k] : 0;
+            this->u[k].seed_total = this->cfg[k].seed_parts ? (uint32_t)((run_jobs + f - 1) / f)
+                : 0;
         }
         std::fill(this->hl.begin(), this->hl.end(), 0);
         for (int c = 0; c < NB_CLASSES; c++)
@@ -772,13 +813,13 @@ public:
         size_t n = this->cfg.size();
         this->halo_in = &halo_inputs;
         Step &s = this->stepped;
-        bool busy = false, waits = false;
+        bool busy = false, waits = false, drain_held = false;
         // NB (D189): a forked input's units fire together; one that would fire waits while
         // another cannot, so the cycle is decided again with it blocked
         std::fill(this->blocked.begin(), this->blocked.end(), false);
         while (true)
         {
-            this->decide(cycle, inputs, seeds, holds, outer_room, &busy, &waits);
+            this->decide(cycle, inputs, seeds, holds, outer_room, &busy, &waits, &drain_held);
             bool held = false;
             for (const std::vector<int> &f : this->forks)
             {
@@ -844,6 +885,12 @@ public:
                 us.seed_part = 0;
                 us.seed_loads++;
             }
+            us.seed_swaps += st.swap;
+            // NB (D237): a push loads the drain register, each part sent empties one
+            if (c.drain)
+            {
+                us.drain_left = st.push ? this->drain[k] : us.drain_left - st.drain;
+            }
             if (st.fire)
             {
                 us.has_fired = true;
@@ -896,7 +943,7 @@ public:
             advance(this->fl[i], ls, e.depth);
         }
 
-        bool frozen = false;
+        bool frozen = drain_held;   // NB (D237): a drain's part held for the writer
         for (int k : this->outputs)
         {
             frozen = frozen || s.units[k].frozen;
@@ -937,6 +984,7 @@ public:
     std::vector<uint32_t> rows;             // per unit, its ROWS: the bank's rows used
     std::vector<uint32_t> hold;             // per unit, its HOLD_BEATS: H without a bank
     std::vector<uint32_t> seed_jobs;        // per unit, its held seed's SEED_JOBS: jobs a load
+    std::vector<uint32_t> drain;            // per unit, its drained output's parts this run
     std::vector<uint32_t> firings_per_run;  // per unit, its n
     int64_t classes[NB_CLASSES];
     int runs;
@@ -950,7 +998,10 @@ private:
         uint32_t firings = 0;
         int lane = 0;
         uint32_t seed_loads = 0;    // a held seed's loads made this run
+        uint32_t seed_swaps = 0;    // ahead: the loads swapped in (their first jobs fired)
+        uint32_t seed_total = 0;    // the loads this run
         int seed_part = 0;          // the parts of its next load popped so far
+        uint32_t drain_left = 0;    // a drained output's parts still in its register
     };
 
     struct LinkState
@@ -984,7 +1035,7 @@ private:
     // *waits for the cycle's class
     void decide(int64_t cycle, const std::vector<bool> &inputs, const std::vector<bool> &seeds,
         const std::vector<bool> &holds, const std::vector<bool> &outer_room, bool *busy,
-        bool *waits)
+        bool *waits, bool *drain_held)
     {
         size_t n = this->cfg.size();
         Step &s = this->stepped;
@@ -1055,6 +1106,7 @@ private:
 
         *busy = fill_busy;
         *waits = fill_waits;
+        *drain_held = false;
         for (size_t h = 0; h < this->halos.size(); h++)
         {
             s.halos[h].fill = this->fills[h];
@@ -1066,6 +1118,16 @@ private:
             const UnitState &us = this->u[k];
             UnitStep &st = s.units[k];
             bool room = outer_room[k];
+            // NB (D237): a drained output sends a part while the writer has room; the unit
+            // pushes into the register when it is empty or its last part leaves now
+            if (c.drain)
+            {
+                st.drain = us.drain_left > 0 && outer_room[k];
+                st.dpart = st.drain ? (int)(this->drain[k] - us.drain_left) : 0;
+                room = us.drain_left == 0 || (us.drain_left == 1 && st.drain);
+                *busy = *busy || st.drain;
+                *drain_held = *drain_held || (us.drain_left > 0 && !outer_room[k]);
+            }
             for (int i : this->outs[k])
             {
                 const Link &e = this->links[i];
@@ -1093,8 +1155,14 @@ private:
             st.seed = st.fire && st.first && c.seeded;
             st.take = st.fire && us.firings % this->period(k) == 0 &&
                 (c.held || this->holding[k]);
-            // NB (D226): a held seed's load pops a part a cycle, before the job it seeds
-            if (this->loading[k] && us.firings < this->firings_per_run[k] && seeds[k])
+            // NB (D236): ahead, a load's first job's first firing swaps it in
+            uint32_t f = std::max<uint32_t>(this->seed_jobs[k], 1);
+            st.swap = c.seed_ahead && st.fire && st.first && st.job % f == 0;
+            // NB (D226): a held seed's load pops a part a cycle, before the job it seeds;
+            // NB (D236): ahead, whenever the next register is free and loads are left
+            bool free = us.seed_loads == us.seed_swaps + (st.swap ? 1u : 0u);
+            if (c.seed_ahead ? seeds[k] && us.seed_loads < us.seed_total && free
+                : this->loading[k] && us.firings < this->firings_per_run[k] && seeds[k])
             {
                 st.pop = true;
                 st.part = us.seed_part;
@@ -1128,7 +1196,7 @@ private:
         }
         for (size_t k = 0; k < this->u.size(); k++)
         {
-            if (this->u[k].firings != this->firings_per_run[k])
+            if (this->u[k].firings != this->firings_per_run[k] || this->u[k].drain_left)
             {
                 return false;
             }
