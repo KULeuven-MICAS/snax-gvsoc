@@ -98,8 +98,23 @@
 //                                   words of a register of the seed's beat,
 //                                   loaded before the first of every
 //                                   SEED_JOBS jobs (from the start) and kept
-//                                   (snax_group.hpp's rule); never carried,
-//                                   a bank's, copied or sliced; absent, 0
+//                                   (snax_group.hpp's rule); a copied unit's
+//                                   its whole beat (its map's), routed from
+//                                   the register; never carried, a bank's or
+//                                   sliced; absent, 0
+//                seed_ahead         optional, with seed_parts: the parts go
+//                                   into a second register, popped while it
+//                                   is free, which the swap of the load's
+//                                   first job makes the seed; absent, false
+//                drain_parts        optional, on a chain's sink of one
+//                                   output (no packer, no bank, not carried):
+//                                   its output drained in parts, one per
+//                                   type (typed's widths, or its one type),
+//                                   P_t; the writer moves the widest type's
+//                                   words / P_0 a beat (its num_channel),
+//                                   part p words [p B, (p + 1) B) of the
+//                                   result's beat at the task's type, kept in
+//                                   a register from its push; absent, none
 //                op                 SimdLanes' op (add ... max, axpby,
 //                                   axpbypcz, requant, threshold, iexp,
 //                                   recip, qmul or rqadd); a fold's add or
@@ -257,6 +272,8 @@ private:
         bool hold = false;      // held for a bank row: moved on the rule's take
         int parts = 0;          // a held seed's parts P: moved on the rule's pop, into reg
         std::vector<uint64_t> reg;  // a held seed's register: the seed's beat, P beats long
+        bool ahead = false;     // its parts popped into next, which the rule's swap makes reg
+        std::vector<uint64_t> next; // ahead: the next load's register
         int halo = -1;          // a halo's source: moved (or popped) on the halo's pop
         SnaxType type = {64, true};
         int lanes = 1;
@@ -285,6 +302,9 @@ private:
         std::vector<uint64_t> words_out;    // the words a sending push moves
         int typed = -1;         // of several types: its retyper (retypers)
         std::vector<uint64_t> narrow;       // the beat it gives the writer, retyped
+        std::vector<int> drain_parts;       // drained: its parts per type (empty: not drained)
+        int part_words = 0;                 // drained: the words a part moves, B
+        std::vector<uint64_t> reg;          // drained: the pushed beat, at the task's type
     };
 
     std::vector<OuterIn> in_itf;        // sized once, before any port is registered
@@ -481,10 +501,34 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         }
         js::Config *parts_prop = u->get("seed_parts");
         int parts = parts_prop ? this->props.as_int(parts_prop, w + ".seed_parts") : 0;
-        if (parts < 0 || (parts > 0 && (seed == -1 || carry || p.rows > 1 || !copies.empty())))
+        if (parts < 0 || (parts > 0 && (seed == -1 || carry || p.rows > 1)))
         {
             this->trace.fatal("Property %s.seed_parts: %d; a held seed is a seed in one part or "
-                "more, not carried, a bank's or a copied unit's\n", w.c_str(), parts);
+                "more, not carried nor a bank's\n", w.c_str(), parts);
+        }
+        js::Config *ahead_prop = u->get("seed_ahead");
+        bool ahead = ahead_prop && this->props.as_bool(ahead_prop, w + ".seed_ahead");
+        if (ahead && parts < 1)
+        {
+            this->trace.fatal("Property %s.seed_ahead: true, but the seed is not held; only a "
+                "held seed (seed_parts) is loaded ahead\n", w.c_str());
+        }
+        // NB (D237): a drained output's parts per type, its writer a part a beat
+        std::vector<int> drain_parts;
+        js::Config *drain_prop = u->get("drain_parts");
+        for (js::Config *x : drain_prop ? this->props.as_list(drain_prop, w + ".drain_parts")
+            : std::vector<js::Config *>())
+        {
+            drain_parts.push_back(this->props.as_int(x, w + ".drain_parts"));
+            if (drain_parts.back() < 1)
+            {
+                this->trace.fatal("Property %s.drain_parts: a part count below 1\n", w.c_str());
+            }
+        }
+        if (!drain_parts.empty() && (carry || p.rows > 1))
+        {
+            this->trace.fatal("Property %s.drain_parts: a drained output is not a bank's nor a "
+                "carried unit's\n", w.c_str());
         }
         js::Config *hold_beats_prop = u->get("hold_beats");
         bool hold_beats = hold_beats_prop &&
@@ -574,6 +618,7 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             int words = d_in > 1 ? channels : copies.empty() ? snax_words(lanes,
                 p.in_types.back()) : snax_beat_words(elems, p.in_types.back());
             int seed_parts = is_seed ? parts : 0;
+            // NB (D226): a copied unit's held seed is its whole beat, its map's elements
             if (seed_parts > 0 && (d_in > 1 || words % seed_parts))
             {
                 this->trace.fatal("Property %s.seed_parts: %d, but the seed's beat is %d words, "
@@ -609,6 +654,8 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             // NB (D226): a held seed's reader moves one part a beat, its register the whole
             o.parts = seed_parts;
             o.reg.assign(seed_parts ? words : 0, 0);
+            o.ahead = seed_parts && ahead;
+            o.next.assign(o.ahead ? words : 0, 0);  // NB (D236): the next load's register
             o.words = seed_parts ? words / seed_parts : words;
             o.slicers.assign(channels, SnaxSlicer());
             for (SnaxSlicer &x : o.slicers)
@@ -617,9 +664,10 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             }
             o.words_in.assign(channels, 0);
             o.copied = !copies.empty();
-            // a sliced beat is its slices, one a channel: one word without copies
-            o.beat.assign(o.copied ? snax_beat_words(elems, p.in_types.back()) : d_in > 1 ? 1
-                : o.words, 0);
+            // a sliced beat is its slices, one a channel: one word without copies; a held
+            // seed's a part, its reader's
+            o.beat.assign(seed_parts ? o.words : o.copied ? snax_beat_words(elems,
+                p.in_types.back()) : d_in > 1 ? 1 : o.words, 0);
             o.broadcast = broadcast;
             o.hold = hold;
             o.type = p.in_types.back();
@@ -739,7 +787,9 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
         c.rows = p.rows;
         c.held = held;
         c.seed_parts = parts;
+        c.seed_ahead = ahead;
         c.hold_beats = hold_beats;
+        c.drain = !drain_parts.empty();
         if (hold_beats && !held)
         {
             this->trace.fatal("Property %s.hold_beats: true, but no input is held\n", w.c_str());
@@ -796,6 +846,21 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             }
             o.words_out.assign(channels, 0);
             o.words = d > 1 ? channels : o.words;
+            // NB (D237): the writer moves B = words / P_0 a beat, the register the whole
+            if (!drain_parts.empty() && (d > 1 || o.words % drain_parts[0]))
+            {
+                this->trace.fatal("Property %s.drain_parts: %d parts of a %d-word output; a "
+                    "drained output is not packed and its widest type's parts split its words "
+                    "evenly\n", w.c_str(), drain_parts[0], o.words);
+            }
+            o.drain_parts = drain_parts;
+            o.part_words = drain_parts.empty() ? 0 : o.words / drain_parts[0];
+            o.reg.assign(drain_parts.empty() ? 0 : o.words, 0);
+        }
+        else if (!drain_parts.empty())
+        {
+            this->trace.fatal("Property %s.drain_parts: the unit has no outer output; a drained "
+                "output is a chain's sink's\n", w.c_str());
         }
         // NB (D231): its ports of several types, each through a retyper of the task's type
         this->unit_typed.emplace_back();
@@ -860,6 +925,18 @@ SnaxGroup::SnaxGroup(vp::ComponentConf &config)
             {
                 oo->typed = this->retypers.size();
                 oo->narrow.assign(oo->words, 0);
+            }
+            // NB (D237): a drained typed output: P_t = ceil(w_t / B), each type's words w_t
+            for (size_t t = 0; oo && !oo->drain_parts.empty() && t < types.size(); t++)
+            {
+                int wt = r.words_of(t), b = oo->part_words;
+                if (oo->drain_parts.size() != types.size() ||
+                    oo->drain_parts[t] != (wt + b - 1) / b || (wt % b && wt > b))
+                {
+                    this->trace.fatal("Property %s.drain_parts: one per type, type %ld's ceil(%d "
+                        "words / %d) parts, its words a multiple of %d or fewer\n",
+                        w.c_str(), (long)t, wt, b, b);
+                }
             }
             this->unit_typed.back().push_back(this->retypers.size());
             this->typed_names.push_back(oi ? oi->name : oo->name);
@@ -1414,7 +1491,16 @@ vp::IoReqStatus SnaxGroup::ctrl_req(vp::Block *__this, vp::IoReq *req)
         }
     }
 
-    switch (_this->rule.start(cycle, jobs, ts, rows, hold, _this->seed_jobs))
+    // NB (D237): each drained output's parts at the task's type
+    std::vector<uint32_t> drain(_this->fixed_t.size(), 0);
+    for (const OuterOut &o : _this->out_itf)
+    {
+        if (!o.drain_parts.empty())
+        {
+            drain[o.unit] = o.drain_parts[o.typed >= 0 ? types[o.typed] : 0];
+        }
+    }
+    switch (_this->rule.start(cycle, jobs, ts, rows, hold, _this->seed_jobs, drain))
     {
         case SnaxGroupRule::REFUSED:
             _this->trace.force_warning("Start (shell CSRs from %d) refused at cycle %ld: busy\n",
@@ -1593,10 +1679,17 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
                 o.id = snax_arg_get(&_this->beat_req, SNAX_ARG_TAG) == SNAX_TAG_BEAT
                     ? (long)snax_arg_get(&_this->beat_req, SNAX_ARG_ID) : -1L;
             }
+            // NB (D236): ahead, the swap makes the next load's register the seed, before this
+            // cycle's pop writes the load after it
+            if (o.ahead && step.units[k].swap)
+            {
+                o.reg = o.next;
+            }
             // NB (D226): a held seed's part p fills words [p k, (p + 1) k) of its register
+            // (ahead, of the next load's)
             if (moved && o.parts)
             {
-                std::copy(o.beat.begin(), o.beat.end(), o.reg.begin() +
+                std::copy(o.beat.begin(), o.beat.end(), (o.ahead ? o.next : o.reg).begin() +
                     step.units[k].part * o.words);
             }
             // NB (D192): a carried seed's beat is taken every job, its value 0 before CARRY
@@ -1651,6 +1744,22 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
         }
 
         _this->data.cycle(step, _this->outer);
+        // NB (D237): a drained output sends part p of its register, words [p B, (p + 1) B),
+        // before a push loads it again
+        for (OuterOut &o : _this->out_itf)
+        {
+            const SnaxGroupRule::UnitStep &st = step.units[o.unit];
+            if (!o.drain_parts.empty() && st.drain)
+            {
+                _this->move(o.itf, true, o.reg.data() + st.dpart * o.part_words, o.part_words);
+                if (_this->ev.beats.get_active())
+                {
+                    _this->ev.beats.msg(vp::Trace::LEVEL_INFO, "%ld drain part=%d value=%s\n",
+                        (long)cycle, st.dpart, snax_words_text(o.reg.data() + st.dpart *
+                        o.part_words, o.part_words).c_str());
+                }
+            }
+        }
         // Each output's push; with several outputs its line names its unit
         for (OuterOut &o : _this->out_itf)
         {
@@ -1669,7 +1778,11 @@ void SnaxGroup::cycle_handler(vp::Block *__this, vp::ClockEvent *event)
                 std::copy(o.narrow.begin(), o.narrow.end(), out.begin());
             }
             bool last = o.pushes + 1 == o.results;
-            if (o.packers[0].d_out == 1)
+            if (!o.drain_parts.empty())
+            {
+                o.reg = out;    // NB (D237): kept, sent a part a beat from the next cycle
+            }
+            else if (o.packers[0].d_out == 1)
             {
                 _this->move(o.itf, true, out.data(), o.words);
             }

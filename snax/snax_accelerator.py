@@ -57,7 +57,9 @@ word (1 unless packed); d_in, per input its pops per 64-bit word (1 unless slice
 broadcast, per input whether its reader's one lane goes to all lanes; hold, per input
 whether it is read once a bank row (or HOLD_BEATS firings) and kept; rows, a Mac's bank rows
 (1 without); hold_beats, true for a unit without a bank that holds (its HOLD_BEATS); carry,
-whether its seed is carried; seed_parts, a held seed's parts (absent unheld); a copied unit's
+whether its seed is carried; seed_parts, a held seed's parts (absent unheld), seed_ahead, true
+when it is loaded a job ahead (absent otherwise); drain_parts, a drained output's parts per type
+(absent undrained); a copied unit's
 copies (its levels' counts), beats (per input
 its beat map, its copy strides then its lane stride, [] for one a link feeds) and out_beat
 (its output's, [] when linked); typed, only when it has ports of several types (dtypes), in
@@ -224,6 +226,11 @@ def group_units(accelerator, group) -> tuple:
             # NB (D226): a held seed's parts, its register loaded every SEED_JOBS jobs
             **({'seed_parts': u.ports[SEED].seed_parts}
                if SEED in u.ports and u.ports[SEED].seed_parts else {}),
+            # NB (D236): its next load popped into a second register a job ahead
+            **({'seed_ahead': True} if SEED in u.ports and u.ports[SEED].seed_ahead else {}),
+            # NB (D237): its output drained in parts, one count per type
+            **({'drain_parts': list(out_port.drain_parts)}
+               if out_port.drain_parts is not None else {}),
             # a copied unit's levels and beat maps, [] on a link (copy-major there)
             **({'copies': list(u.copies),
                 'beats': [[] if f'{u.name}.{p}' in to else beat(u.ports[p]) for p in ins],

@@ -177,9 +177,12 @@ its dtype's bits / 64) are its mover's num_channel (a fold's one-lane output:
 1); a held input (``hold``) is a broadcast input of a bank (outer, or a held link's), read
 once a row, or an outer broadcast input of a unit without a bank with HOLD_BEATS, read once
 every HOLD_BEATS firings, and a carried seed (``carry``) a seed, 0 before CARRY jobs; a held
-seed (``seed_parts`` P) a seed neither held nor carried, of an uncopied unit without a bank,
-its unit's CSRs SEED_JOBS after CARRY, its reader of num_channel the seed's words / P, unsliced
-(gen.args, gen.hold, gen.seed); a group's units are copied alike (gen.group), a
+seed (``seed_parts`` P, ``seed_ahead`` loaded a job ahead) a seed neither held nor carried, of a
+unit without a bank (a copied one's its whole beat), its unit's CSRs SEED_JOBS after CARRY, its
+reader of num_channel the seed's words / P, unsliced; a drained output (``drain_parts``, its
+parts per type) a sink's output, not packed, a bank's or a carried unit's, its writer of
+num_channel the widest type's words / P_0 (gen.args, gen.hold, gen.seed, gen.drain); a group's
+units are copied alike (gen.group), a
 halo's unit not at all (CfgTargetError, not modelled yet); an outer output with d_out fills one
 word with d_out results, on one channel, through SnaxGroup's packer; an outer input with d_in takes one
 word on one channel, d_in pops of its lanes through SnaxGroup's slicer, d_in
@@ -555,7 +558,9 @@ class Port:
     slicer feeds, d_in; ``broadcast`` on an outer input whose reader gives one lane to all of
     them; ``hold`` on one read once a bank row (or HOLD_BEATS firings) and kept; ``carry`` on a seed that is its unit's
     own output, 0 before CARRY jobs; ``seed_parts`` on a held seed, the beats its reader brings
-    the seed's beat in, kept in a register for SEED_JOBS jobs (0 unheld)."""
+    the seed's beat in, kept in a register for SEED_JOBS jobs (0 unheld), ``seed_ahead`` with
+    them, loaded a job ahead into a second register; ``drain_parts`` on a drained output, its
+    parts per type (None undrained)."""
 
     port: str
     dtype: str
@@ -567,6 +572,8 @@ class Port:
     hold: bool = False
     carry: bool = False
     seed_parts: int = 0
+    seed_ahead: bool = False
+    drain_parts: tuple = None
     beat: tuple = None  # a copied unit's beat map: (copy strides, outermost first; lane stride)
     dtypes: tuple = None    # its types over its tasks, widest first (dtype the first), or None
     beats: tuple = None     # with dtypes on a copied unit: a beat map per type, beat the first
@@ -1092,6 +1099,20 @@ def _port(node: _Node) -> Port:
     if seed_parts < 0 or 'seed_parts' in node.value and seed_parts < 1:
         raise CfgTypeError(node.file, node.where('seed_parts'),
             f'{seed_parts}: a held seed\'s parts, 1 or more (absent when not held)')
+    seed_ahead = node.get('seed_ahead', bool, False)
+    if seed_ahead and seed_parts < 1:
+        raise CfgTypeError(node.file, node.where('seed_ahead'),
+            'only a held seed (seed_parts) is loaded ahead (absent when false)')
+    drain_parts = None
+    if 'drain_parts' in node.value:
+        drain_parts = node.get('drain_parts', list)
+        if (direction != 'out' or not drain_parts
+                or any(not isinstance(x, int) or isinstance(x, bool) or x < 1
+                       for x in drain_parts)):
+            raise CfgTypeError(node.file, node.where('drain_parts'),
+                f'{drain_parts!r}: a drained output\'s parts per type, each 1 or more (absent '
+                'when not drained)')
+        drain_parts = tuple(drain_parts)
     beat = _beat_map(node.node('beat')) if 'beat' in node.value else None
     dtypes = None
     if 'dtypes' in node.value:
@@ -1107,9 +1128,14 @@ def _port(node: _Node) -> Port:
         dtypes = tuple(names)
     beats = (tuple(_beat_map(b) for b in node.nodes('beats')) if 'beats' in node.value
              else None)
+    if drain_parts is not None and len(drain_parts) != (len(dtypes) if dtypes else 1):
+        raise CfgTypeError(node.file, node.where('drain_parts'),
+            f'{list(drain_parts)}: one count per type the port takes, '
+            f'{len(dtypes) if dtypes else 1}')
     return Port(port=node.get('port', str), dtype=dtype, lanes=lanes, dir=direction, d_out=d_out,
-                d_in=d_in, broadcast=broadcast, hold=hold, carry=carry, seed_parts=seed_parts, beat=beat,
-                dtypes=dtypes, beats=beats)
+                d_in=d_in, broadcast=broadcast, hold=hold, carry=carry, seed_parts=seed_parts,
+                seed_ahead=seed_ahead, drain_parts=drain_parts, beat=beat, dtypes=dtypes,
+                beats=beats)
 
 
 def _beat_map(b: _Node) -> tuple:
@@ -1299,9 +1325,15 @@ def _unit(node: _Node) -> Unit:
         if why is not None:
             raise CfgTargetError(node.file, f'{node.where("ports")}.{key}.seed_parts',
                 f'gen.hold_seed: {why}')
-        if copies:
-            raise CfgTargetError(node.file, f'{node.where("ports")}.{key}.seed_parts',
-                'gen.hold_seed: a copied unit\'s held seed is not modelled yet')
+    for key, x in unit_ports.items():  # NB (D237): a drained output is a plain sink's
+        if x.drain_parts is None:
+            continue
+        why = ('a drained output is not packed (d_out)' if x.d_out > 1 else
+               f'a drained output is not a bank\'s (rows {rows})' if rows > 1 else
+               'a drained output is not a carried unit\'s' if carried else None)
+        if why is not None:
+            raise CfgTargetError(node.file, f'{node.where("ports")}.{key}.drain_parts',
+                f'gen.drain: {why}')
     for key, x in unit_ports.items():
         if x.hold and ((rows == 1 and not holds) or not x.broadcast or key == SEED):
             raise CfgTargetError(node.file, f'{node.where("ports")}.{key}',
@@ -1652,6 +1684,9 @@ def _check_links(node: _Node, acc: Accelerator):
             if b[0].hold and k.depth < 1:
                 fail('groups', f'{what}: depth {k.depth} into {k.to}, held for a bank row; a '
                      'held link is a buffer, depth 1 or more')
+            if a[0].drain_parts is not None:  # NB (D237): drained only to its writer
+                fail('groups', f'{what}: {k.from_} is drained (drain_parts); a drained output '
+                     'is a chain\'s sink\'s, to its writer, not linked')
             dst = acc.unit(k.to.split('.', 1)[0])
             if b[0].hold and dst.params.get('rows', 1) == 1:
                 fail('groups', f'{what}: into {k.to}, held, but {dst.name} has no bank; a unit '
@@ -2041,6 +2076,9 @@ def _port_words(accelerator: Accelerator, entry: str, output: bool, channels: in
                     f'{lanes * port.width * port.d_in} bits, not one 64-bit word, or '
                     f'{mover} has num_channel {channels}, not 1')
         return None
+    if port.drain_parts is not None:  # NB (D237): a drained output's writer moves a part a beat
+        words = 1 if CATALOGUE[u.datapath].reduces else lanes * port.width // 64
+        return _drain_words(entry, port, words, channels, mover)
     if CATALOGUE[u.datapath].reduces and output:
         if channels != 1:
             return (f"{entry}: a fold's output is one 64-bit word per beat, but {mover} has "
@@ -2077,9 +2115,27 @@ def _copied_words(entry: str, port: Port, copies: tuple, channels: int, mover: s
                     f'{mover} has num_channel {channels}')
         return None
     bits = elems * port.width
+    if bits % 64 == 0 and port.seed_parts:  # NB (D226): a held seed's beat in P parts
+        if channels * port.seed_parts != bits // 64:
+            return (f'{entry}: a held seed of {bits // 64} 64-bit words in {port.seed_parts} '
+                    f'parts, but {mover} has num_channel {channels}: num_channel x parts must '
+                    'be the seed\'s words')
+        return None
+    if bits % 64 == 0 and port.drain_parts is not None:
+        return _drain_words(entry, port, bits // 64, channels, mover)
     if bits % 64 != 0 or bits // 64 != channels:
         return (f'{entry}: its beat of {elems} elements of {port.width} bits is {bits / 64:g} '
                 f'64-bit words, but {mover} has num_channel {channels}: they must match')
+    return None
+
+
+def _drain_words(entry: str, port: Port, words: int, channels: int, mover: str):
+    """A drained output's writer (D237): num_channel B, the widest type's words in P_0 parts of
+    B, so B x P_0 is them; a narrower type's parts SnaxGroup checks against its retyper."""
+    if channels * port.drain_parts[0] != words:
+        return (f'{entry}: a drained output of {words} 64-bit words in {port.drain_parts[0]} '
+                f'parts, but {mover} has num_channel {channels}: num_channel x parts must be '
+                'its words')
     return None
 
 
