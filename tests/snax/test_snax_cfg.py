@@ -1518,6 +1518,47 @@ class HeldSeed(unittest.TestCase):
                    "set conv's data_reader_params[2] has num_channel 2: num_channel x parts must "
                    "be the seed's words")
 
+    def test_ahead(self):
+        """seed_ahead read with its parts; refused on a seed that is not held."""
+        self.mac()["ports"]["seed"]["seed_ahead"] = True
+        self.assertTrue(self.load().accelerators[0].groups[0].units[0].ports["seed"].seed_ahead)
+        del self.mac()["ports"]["seed"]["seed_parts"]
+        self.fails(snax_cfg.CfgTypeError, "only a held seed (seed_parts) is loaded ahead")
+
+
+class DrainedOutput(unittest.TestCase):
+    """forge/conv2d_int_v1_1's requant output (2 words of int8 on a writer of 2 channels)
+    drained: its parts per type against the writer, and the outputs never drained."""
+
+    setUp, tearDown, load, fails, mac = (HeldSeed.setUp, HeldSeed.tearDown, HeldSeed.load,
+                                         HeldSeed.fails, HeldSeed.mac)
+
+    def requant(self):
+        return self.acc["accelerators"][0]["groups"][0]["units"][1]
+
+    def test_read(self):
+        self.requant()["ports"]["out"]["drain_parts"] = [1]
+        out = self.load().accelerators[0].groups[0].units[1].ports["out"]
+        self.assertEqual(out.drain_parts, (1,))
+
+    def test_parts_against_the_writer(self):
+        self.requant()["ports"]["out"]["drain_parts"] = [2]
+        self.fails(snax_cfg.CfgSlotError, "requant.out: a drained output of 2 64-bit words in 2 "
+                   "parts, but set conv's data_writer_params[0] has num_channel 2: num_channel x "
+                   "parts must be its words")
+
+    def test_refused(self):
+        """On an input, one count per type, on a linked output."""
+        self.requant()["ports"]["a"]["drain_parts"] = [1]
+        self.fails(snax_cfg.CfgTypeError, "a drained output's parts per type")
+        self.acc = json.loads((FORGE / "conv2d_int_v1_1" / "accelerator.json").read_text())
+        self.requant()["ports"]["out"]["drain_parts"] = [1, 1]
+        self.fails(snax_cfg.CfgTypeError, "one count per type the port takes, 1")
+        self.acc = json.loads((FORGE / "conv2d_int_v1_1" / "accelerator.json").read_text())
+        self.mac()["ports"]["out"]["drain_parts"] = [1]
+        self.fails(snax_cfg.CfgSlotError, "mac.out is drained (drain_parts); a drained output is "
+                   "a chain's sink's, to its writer, not linked")
+
 
 def blur_unit(name="rowblur", lanes=8, d_in=1) -> dict:
     """snax-forge's row blur (blur_rows_v1): SimdLanes axpbypcz of three uint8 taps."""

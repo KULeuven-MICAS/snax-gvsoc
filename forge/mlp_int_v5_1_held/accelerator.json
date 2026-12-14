@@ -1,0 +1,133 @@
+{
+ "design_point": "out/design/mlp_int_v5_1_held/design_point.json",
+ "tag": "snax_forge_mlp_int_v5_1",
+ "accelerators": [
+  {
+   "name": "layer1",
+   "inputs": ["mul1.a", "mul1.b", "sum1.seed"],
+   "outputs": ["requant1.out"],
+   "groups": [
+    {
+     "name": "layer1",
+     "csrs": [
+      {"name": "START", "access": "rw", "offset": 0, "width": 1},
+      {"name": "JOBS", "access": "rw", "offset": 1, "width": 32},
+      {"name": "STATUS", "access": "ro", "offset": 8, "width": 2},
+      {"name": "BUSY_COUNTER", "access": "ro", "offset": 9, "width": 32}
+     ],
+     "units": [
+      {
+       "name": "mul1",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "copies": [8],
+       "ports": {
+        "a": {
+         "port": "a",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 8,
+         "beat": {"copies": [8], "lane": 1}
+        },
+        "b": {
+         "port": "b",
+         "dir": "in",
+         "dtype": "int8",
+         "lanes": 8,
+         "beat": {"copies": [0], "lane": 1}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 8,
+         "beat": {"copies": [8], "lane": 1}
+        }
+       },
+       "opType": "int32",
+       "params": {"op": "mul"},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": []
+      },
+      {
+       "name": "sum1",
+       "brm": "accumulate",
+       "datapath": "TreeAccumulate",
+       "copies": [8],
+       "ports": {
+        "a": {
+         "port": "in",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 8,
+         "beat": {"copies": [8], "lane": 1}
+        },
+        "seed": {
+         "port": "seed",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 1,
+         "seed_parts": 4,
+         "beat": {"copies": [1], "lane": 0},
+         "seed_ahead": true
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [1], "lane": 0}
+        }
+       },
+       "params": {"op": "add"},
+       "timing": {"latency": 1, "ii": 1, "span": 1},
+       "csrs": [
+        {"name": "JOB_BEATS", "access": "rw", "offset": 2, "width": 32},
+        {"name": "SEED_JOBS", "access": "rw", "offset": 3, "width": 32}
+       ]
+      },
+      {
+       "name": "requant1",
+       "brm": "simd",
+       "datapath": "SimdLanes",
+       "copies": [8],
+       "ports": {
+        "a": {
+         "port": "a",
+         "dir": "in",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [1], "lane": 0}
+        },
+        "out": {
+         "port": "out",
+         "dir": "out",
+         "dtype": "int32",
+         "lanes": 1,
+         "beat": {"copies": [1], "lane": 0},
+         "dtypes": ["int32", "int8"],
+         "beats": [{"copies": [1], "lane": 0}, {"copies": [1], "lane": 0}],
+         "drain_parts": [1, 1]
+        }
+       },
+       "opType": "int32",
+       "params": {"op": "requant"},
+       "scalars": {"d": "int32", "lo": "int32", "hi": "int32"},
+       "timing": {"latency": 0, "ii": 1, "span": 1},
+       "csrs": [
+        {"name": "D", "access": "rw", "offset": 4, "width": 32, "pin": "d"},
+        {"name": "LO", "access": "rw", "offset": 5, "width": 32, "pin": "lo"},
+        {"name": "HI", "access": "rw", "offset": 6, "width": 32, "pin": "hi"},
+        {"name": "OUT_TYPE", "access": "rw", "offset": 7, "width": 1}
+       ]
+      }
+     ],
+     "links": [
+      {"name": "tmp1_prod", "from": "mul1.out", "to": "sum1.a", "depth": 0},
+      {"name": "z1", "from": "sum1.out", "to": "requant1.a", "depth": 0}
+     ]
+    }
+   ]
+  }
+ ]
+}

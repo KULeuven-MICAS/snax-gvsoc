@@ -1,0 +1,31 @@
+# mac (Mac, T 2, seeded) alone, JOBS 6, its seed held and loaded ahead: 2 parts a load, SEED_JOBS 3, so two loads (jobs 0 and 3); the seed missing in cycles 3 to 7 and 9
+# written by hand: load 0 pops its 2 parts before job 0 fires; load 1 pops into the second register while jobs 0 to 2 run and is swapped in by job 3's first firing, which waits while its part 1 is missing
+# busy cycles E - s = 17: the unheld run's 13 (J T + L) + load 0's 2 parts + 2 cycles job 3 waits for part 1 of load 1 (a stall_in, then its pop)
+
+unit mac Mac latency 1 ii 1 span 1 t 2 inputs 3 seed 1 parts 2 seed_jobs 3 ahead 1
+jobs 6
+start 0 taken
+expect run index=0 firings=12 busy=15 stall_in=1 stall_out=0 flush=1
+
+# a b mac.seed ready | mac fire give | pop | busy
+cycles
+1 1 1 1 | 0 0 | 0 | 0    # 0: idle
+1 1 1 1 | 0 0 | 1 | 1    # 1: mac pops part 0 of load 0
+1 1 1 1 | 0 0 | 1 | 1    # 2: mac pops part 1 of load 0
+1 1 0 1 | 1 0 | 0 | 1    # 3: mac fires 0, swaps in load 0 (job 0)
+1 1 0 1 | 1 0 | 0 | 1    # 4: mac fires 1 (gives)
+1 1 0 1 | 1 1 | 0 | 1    # 5: mac pushes; mac fires 2 (job 1, from the register)
+1 1 0 1 | 1 0 | 0 | 1    # 6: mac fires 3 (gives)
+1 1 0 1 | 1 1 | 0 | 1    # 7: mac pushes; mac fires 4 (job 2, from the register)
+1 1 1 1 | 1 0 | 1 | 1    # 8: mac fires 5 (gives); mac pops part 0 of load 1 into the second register
+1 1 0 1 | 0 1 | 0 | 1    # 9: mac pushes; stall_in: job 3 waits, part 1 of load 1 missing
+1 1 1 1 | 0 0 | 1 | 1    # 10: mac pops part 1 of load 1; job 3 waits for it
+1 1 1 1 | 1 0 | 0 | 1    # 11: mac fires 6, swaps in load 1 (job 3)
+1 1 1 1 | 1 0 | 0 | 1    # 12: mac fires 7 (gives)
+1 1 1 1 | 1 1 | 0 | 1    # 13: mac pushes; mac fires 8 (job 4, from the register)
+1 1 1 1 | 1 0 | 0 | 1    # 14: mac fires 9 (gives)
+1 1 1 1 | 1 1 | 0 | 1    # 15: mac pushes; mac fires 10 (job 5, from the register)
+1 1 1 1 | 1 0 | 0 | 1    # 16: mac fires 11 (gives)
+1 1 1 1 | 0 1 | 0 | 1    # 17: mac pushes
+1 1 1 1 | 0 0 | 0 | 0    # 18: idle
+1 1 1 1 | 0 0 | 0 | 0    # 19: idle

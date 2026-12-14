@@ -39,7 +39,9 @@ class SnaxGroup(gvsoc.systree.Component):
         (per input, read once a bank row and kept, or every HOLD_BEATS
         firings), hold_beats (optional: a unit without a bank that holds,
         its HOLD_BEATS a start's word after its scalars'), carry (its seed
-        carried), seed_parts (optional: its seed held, P parts a load), k (SimdLanes' constant at one stream, decimal;
+        carried), seed_parts (optional: its seed held, P parts a load), seed_ahead (optional:
+        its held seed loaded a job ahead), drain_parts (optional: its output drained, its parts
+        per type), k (SimdLanes' constant at one stream, decimal;
         "" at two), k1 and k2 (axpby's baked, decimal; "" when not baked),
         scalars (the slots read from CSRs, each [slot, words], in CSR order:
         their words follow a start's JOB_BEATS), latency, ii, span, and t (a
